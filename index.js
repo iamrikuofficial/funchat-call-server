@@ -1,4 +1,3 @@
-
 const express = require("express");
 const admin = require("firebase-admin");
 
@@ -319,7 +318,7 @@ app.get("/get-feed", async (req, res) => {
   }
 });
 
-// Update public profile photo URL
+// Update profile photo URL in both public and private profiles
 app.post("/update-profile-photo", async (req, res) => {
   try {
     const user = await verifyUser(req);
@@ -333,22 +332,39 @@ app.post("/update-profile-photo", async (req, res) => {
       });
     }
 
-    const profileRef = db.ref("publicProfiles/" + uid);
+    const profileSnapshot = await db
+      .ref("publicProfiles/" + uid)
+      .once("value");
 
-    const snapshot = await profileRef.once("value");
-    const profile = snapshot.val();
-
-    if (!profile) {
+    if (!profileSnapshot.exists()) {
       return res.status(404).json({
         error: "Public profile not found"
       });
     }
 
-    await profileRef.update({
-      profilePhotoUrl: profilePhotoUrl,
-      profilePhotoUploaded: true,
-      updatedAt: Date.now()
-    });
+    const updatedAt = Date.now();
+
+    const updates = {};
+
+    updates["publicProfiles/" + uid + "/profilePhotoUrl"] =
+      profilePhotoUrl;
+
+    updates["publicProfiles/" + uid + "/profilePhotoUploaded"] =
+      true;
+
+    updates["publicProfiles/" + uid + "/updatedAt"] =
+      updatedAt;
+
+    updates["users/" + uid + "/profilePhotoUrl"] =
+      profilePhotoUrl;
+
+    updates["users/" + uid + "/profilePhotoUploaded"] =
+      true;
+
+    updates["users/" + uid + "/updatedAt"] =
+      updatedAt;
+
+    await db.ref().update(updates);
 
     res.json({
       success: true,
@@ -358,7 +374,7 @@ app.post("/update-profile-photo", async (req, res) => {
   } catch (error) {
     console.error("Profile photo error:", error);
 
-    res.status(401).json({
+    res.status(500).json({
       error: error.message
     });
   }
