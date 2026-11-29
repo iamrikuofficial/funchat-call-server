@@ -3,7 +3,7 @@ const express = require("express");
 const admin = require("firebase-admin");
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: "1mb" }));
 
 const serviceAccount = JSON.parse(
   process.env.FIREBASE_SERVICE_ACCOUNT
@@ -18,8 +18,52 @@ admin.initializeApp({
 const db = admin.database();
 
 app.get("/", (req, res) => {
-  res.send("FunChat Call Server is running");
+  res.send("FunChat Server is running");
 });
+
+// Verify Firebase user
+async function verifyUser(req) {
+  const header = req.headers.authorization || "";
+
+  if (!header.startsWith("Bearer ")) {
+    throw new Error("Authentication token missing");
+  }
+
+  const token = header.substring(7);
+  return await admin.auth().verifyIdToken(token);
+}
+
+// Only accept media hosted in our Cloudinary account
+function validCloudinaryUrl(url) {
+  if (typeof url !== "string") return false;
+
+  try {
+    const parsed = new URL(url);
+
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname === "res.cloudinary.com" &&
+      parsed.pathname.startsWith("/a25va7jaw/")
+    );
+  } catch (e) {
+    return false;
+  }
+}
+
+// Check accepted friendship from both sides
+async function areFriends(uid1, uid2) {
+  if (uid1 === uid2) return true;
+
+  const first = await db
+    .ref("friends/" + uid1 + "/" + uid2)
+    .once("value");
+
+  const second = await db
+    .ref("friends/" + uid2 + "/" + uid1)
+    .once("value");
+
+  return first.exists() && second.exists();
+}
 
 // Send incoming call notification
 app.post("/send-incoming-call", async (req, res) => {
@@ -67,7 +111,6 @@ app.post("/send-incoming-call", async (req, res) => {
 
     const messageId = await admin.messaging().send(message);
 
-    // Save receiver details so we can notify them when the call ends.
     await db.ref("activeCalls/" + callId).set({
       receiverUid: String(receiverUid)
     });
@@ -153,8 +196,176 @@ app.post("/send-call-ended", async (req, res) => {
   }
 });
 
+// Create a post and distribute it to accepted friends
+app.post("/create-post", async (req, res) => {
+  try {
+    const user = await verifyUser(req);
+    const uid = user.uid;
+
+    const {
+      mediaUrl,
+      mediaType,
+      caption
+    } = req.body;
+
+    if (!mediaUrl || !validCloudinaryUrl(mediaUrl)) {
+      return res.status(400).json({
+        error: "Invalid Cloudinary media URL"
+      });
+    }
+
+    if (mediaType !== "image" && mediaType !== "video") {
+      return res.status(400).json({
+        error: "Media type must be image or video"
+      });
+    }
+
+    if (caption && String(caption).length > 2000) {
+      return res.status(400).json({
+        error: "Caption is too long"
+      });
+    }
+
+    const profileSnapshot = await db
+      .ref("publicProfiles/" + uid)
+      .once("value");
+
+    const profile = profileSnapshot.val() || {};
+
+    const postId = db.ref("posts").push().key;
+    const createdAt = Date.now();
+
+    const post = {
+      postId: postId,
+      uid: uid,
+      fullName: profile.fullName || "FunChat User",
+      username: profile.username || "",
+      profilePhotoUrl: profile.profilePhotoUrl || "",
+      mediaUrl: mediaUrl,
+      mediaType: mediaType,
+      caption: String(caption || ""),
+      createdAt: createdAt
+    };
+
+    const friendsSnapshot = await db
+      .ref("friends/" + uid)
+      .once("value");
+
+    const friendData = friendsSnapshot.val() || {};
+    const updates = {};
+
+    // Save the post in the owner's feed
+    updates["posts/" + postId] = post;
+    updates["userFeeds/" + uid + "/" + postId] = post;
+
+    // Distribute only to mutual accepted friends
+    const friendIds = Object.keys(friendData);
+
+    for (const friendUid of friendIds) {
+      if (await areFriends(uid, friendUid)) {
+        updates[
+          "userFeeds/" + friendUid + "/" + postId
+        ] = post;
+      }
+    }
+
+    await db.ref().update(updates);
+
+    res.json({
+      success: true,
+      postId: postId,
+      sharedWith: friendIds.length
+    });
+
+  } catch (error) {
+    console.error("Create post error:", error);
+
+    res.status(401).json({
+      error: error.message
+    });
+  }
+});
+
+// Get only the logged-in user's feed
+app.get("/get-feed", async (req, res) => {
+  try {
+    const user = await verifyUser(req);
+
+    const snapshot = await db
+      .ref("userFeeds/" + user.uid)
+      .orderByChild("createdAt")
+      .limitToLast(50)
+      .once("value");
+
+    const posts = [];
+
+    snapshot.forEach(child => {
+      posts.push(child.val());
+    });
+
+    posts.sort((a, b) => b.createdAt - a.createdAt);
+
+    res.json({
+      success: true,
+      posts: posts
+    });
+
+  } catch (error) {
+    console.error("Get feed error:", error);
+
+    res.status(401).json({
+      error: error.message
+    });
+  }
+});
+
+// Update public profile photo URL
+app.post("/update-profile-photo", async (req, res) => {
+  try {
+    const user = await verifyUser(req);
+    const uid = user.uid;
+
+    const { profilePhotoUrl } = req.body;
+
+    if (!validCloudinaryUrl(profilePhotoUrl)) {
+      return res.status(400).json({
+        error: "Invalid Cloudinary profile photo URL"
+      });
+    }
+
+    const profileRef = db.ref("publicProfiles/" + uid);
+
+    const snapshot = await profileRef.once("value");
+    const profile = snapshot.val();
+
+    if (!profile) {
+      return res.status(404).json({
+        error: "Public profile not found"
+      });
+    }
+
+    await profileRef.update({
+      profilePhotoUrl: profilePhotoUrl,
+      profilePhotoUploaded: true,
+      updatedAt: Date.now()
+    });
+
+    res.json({
+      success: true,
+      profilePhotoUrl: profilePhotoUrl
+    });
+
+  } catch (error) {
+    console.error("Profile photo error:", error);
+
+    res.status(401).json({
+      error: error.message
+    });
+  }
+});
+
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-  console.log("FunChat Call Server running on port " + PORT);
+  console.log("FunChat Server running on port " + PORT);
 });
