@@ -38,11 +38,10 @@ function validCloudinaryUrl(url) {
 
   try {
     const parsed = new URL(url);
-
     return (
       parsed.protocol === "https:" &&
       parsed.hostname === "res.cloudinary.com" &&
-      parsed.pathname.startsWith("/a25va7jaw/")
+      parsed.pathname.startsWith("/a5va7jaw/")
     );
   } catch (e) {
     return false;
