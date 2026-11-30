@@ -366,8 +366,15 @@ app.post("/update-profile-photo", async (req, res) => {
 
     await db.ref().update(updates);
 
+    console.log("PROFILE PHOTO SAVED:", {
+      uid: uid,
+      profilePhotoUrl: profilePhotoUrl,
+      updatedAt: updatedAt
+    });
+
     res.json({
       success: true,
+      uid: uid,
       profilePhotoUrl: profilePhotoUrl
     });
 
