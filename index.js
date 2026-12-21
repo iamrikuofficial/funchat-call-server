@@ -424,6 +424,50 @@ async function createModerationApproval(uid, mediaUrl, mediaType) {
   return token;
 }
 
+async function consumeModerationApprovals(
+  uid,
+  mediaUrls,
+  mediaTypes,
+  approvalTokens
+) {
+  const approvalsRef = db.ref(
+    "moderationApprovals/" + uid
+  );
+
+  const result = await approvalsRef.transaction(
+    (current) => {
+      if (!current) return;
+
+      const now = Date.now();
+
+      for (let i = 0; i < approvalTokens.length; i++) {
+        const token = approvalTokens[i];
+        const approval = current[token];
+
+        if (
+          !approval ||
+          approval.expiresAt <= now ||
+          approval.mediaUrl !== mediaUrls[i] ||
+          approval.mediaType !== mediaTypes[i]
+        ) {
+          return;
+        }
+      }
+
+      // Consume all tokens together
+      for (const token of approvalTokens) {
+        delete current[token];
+      }
+
+      return current;
+    },
+    undefined,
+    false
+  );
+
+  return result.committed;
+}
+
 // Moderate first, upload second
 app.post(
   "/moderate-upload",
@@ -504,7 +548,6 @@ app.post(
 
       const mediaUrls = req.body.mediaUrls;
       const mediaTypes = req.body.mediaTypes;
-      const approvalTokens = req.body.approvalTokens;
 
       const caption = String(
         req.body.caption || ""
@@ -523,16 +566,30 @@ app.post(
       if (
         !Array.isArray(mediaUrls) ||
         !Array.isArray(mediaTypes) ||
-        !Array.isArray(approvalTokens) ||
+        !Array.isArray(req.body.approvalTokens) ||
         mediaUrls.length === 0 ||
         mediaUrls.length !== mediaTypes.length ||
-        mediaUrls.length !== approvalTokens.length ||
+        mediaUrls.length !== req.body.approvalTokens.length ||
         mediaUrls.length > 10
       ) {
         return res.status(400).json({
           success: false,
           error: "Invalid post media or approval tokens."
         });
+      }
+
+      const approvalTokens = req.body.approvalTokens;
+
+      for (const token of approvalTokens) {
+        if (
+          typeof token !== "string" ||
+          !/^[0-9a-f-]{36}$/i.test(token)
+        ) {
+          return res.status(400).json({
+            success: false,
+            error: "Invalid moderation approval."
+          });
+        }
       }
 
       if (caption.length > 2000) {
@@ -543,7 +600,6 @@ app.post(
       }
 
       const now = Date.now();
-      const consumedRefs = [];
 
       for (let i = 0; i < mediaUrls.length; i++) {
         if (!validCloudinaryUrl(mediaUrls[i])) {
@@ -556,26 +612,6 @@ app.post(
         ) {
           throw new Error("Invalid media type.");
         }
-
-        const token = String(approvalTokens[i] || "").trim();
-        if (!token) {
-          throw new Error("Missing moderation approval token.");
-        }
-
-        const approvalRef = db.ref("moderationApprovals/" + uid + "/" + token);
-        const snap = await approvalRef.once("value");
-        const approval = snap.val();
-
-        if (
-          !approval ||
-          approval.mediaUrl !== mediaUrls[i] ||
-          approval.mediaType !== mediaTypes[i] ||
-          Number(approval.expiresAt || 0) < now
-        ) {
-          throw new Error("Invalid or expired moderation approval.");
-        }
-
-        consumedRefs.push(approvalRef);
       }
 
       let thumbRef = null;
@@ -584,8 +620,14 @@ app.post(
           throw new Error("Invalid thumbnail URL.");
         }
 
-        if (!thumbnailApprovalToken) {
-          throw new Error("Missing thumbnail approval token.");
+        if (
+          typeof thumbnailApprovalToken !== "string" ||
+          !/^[0-9a-f-]{36}$/i.test(thumbnailApprovalToken)
+        ) {
+          return res.status(400).json({
+            success: false,
+            error: "Invalid thumbnail approval token."
+          });
         }
 
         thumbRef = db.ref("moderationApprovals/" + uid + "/" + thumbnailApprovalToken);
@@ -600,12 +642,25 @@ app.post(
         ) {
           throw new Error("Invalid or expired thumbnail approval.");
         }
-
-        consumedRefs.push(thumbRef);
       }
 
       // Check caption again before publishing
       await moderateContent(caption, []);
+
+      // Consume one-time moderation approvals
+      const tokensConsumed = await consumeModerationApprovals(
+        uid,
+        mediaUrls,
+        mediaTypes,
+        approvalTokens
+      );
+
+      if (!tokensConsumed) {
+        return res.status(403).json({
+          success: false,
+          error: "Media approval is invalid, expired, or already used. Please upload again."
+        });
+      }
 
       const profileSnapshot = await db
         .ref("publicProfiles/" + uid)
@@ -652,10 +707,10 @@ app.post(
 
       await postRef.set(post);
 
-      // Consume one-time approvals after successful publish
-      for (const ref of consumedRefs) {
+      // Consume thumbnail approval after successful publish
+      if (thumbRef) {
         try {
-          await ref.remove();
+          await thumbRef.remove();
         } catch (ignored) {}
       }
 
