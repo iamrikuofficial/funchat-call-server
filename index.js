@@ -1,4 +1,3 @@
-
 const express = require("express");
 const admin = require("firebase-admin");
 const OpenAI = require("openai");
@@ -408,6 +407,23 @@ async function uploadToCloudinary(file, mediaType) {
   return data.secure_url;
 }
 
+// Create and save one-time moderation approval
+async function createModerationApproval(uid, mediaUrl, mediaType) {
+  const token = crypto.randomUUID();
+
+  const approval = {
+    mediaUrl: mediaUrl,
+    mediaType: mediaType,
+    expiresAt: Date.now() + (30 * 60 * 1000)
+  };
+
+  await db
+    .ref("moderationApprovals/" + uid + "/" + token)
+    .set(approval);
+
+  return token;
+}
+
 // Moderate first, upload second
 app.post(
   "/moderate-upload",
@@ -450,11 +466,18 @@ app.post(
         mediaType
       );
 
+      const approvalToken = await createModerationApproval(
+        req.user.uid,
+        secureUrl,
+        mediaType
+      );
+
       return res.json({
         success: true,
         approved: true,
         mediaUrl: secureUrl,
-        mediaType: mediaType
+        mediaType: mediaType,
+        approvalToken: approvalToken
       });
 
     } catch (error) {
@@ -481,6 +504,7 @@ app.post(
 
       const mediaUrls = req.body.mediaUrls;
       const mediaTypes = req.body.mediaTypes;
+      const approvalTokens = req.body.approvalTokens;
 
       const caption = String(
         req.body.caption || ""
@@ -492,17 +516,22 @@ app.post(
       const thumbnailUrl = String(
         req.body.thumbnailUrl || ""
       );
+      const thumbnailApprovalToken = String(
+        req.body.thumbnailApprovalToken || ""
+      );
 
       if (
         !Array.isArray(mediaUrls) ||
         !Array.isArray(mediaTypes) ||
+        !Array.isArray(approvalTokens) ||
         mediaUrls.length === 0 ||
         mediaUrls.length !== mediaTypes.length ||
+        mediaUrls.length !== approvalTokens.length ||
         mediaUrls.length > 10
       ) {
         return res.status(400).json({
           success: false,
-          error: "Invalid post media."
+          error: "Invalid post media or approval tokens."
         });
       }
 
@@ -512,6 +541,9 @@ app.post(
           error: "Caption is too long."
         });
       }
+
+      const now = Date.now();
+      const consumedRefs = [];
 
       for (let i = 0; i < mediaUrls.length; i++) {
         if (!validCloudinaryUrl(mediaUrls[i])) {
@@ -524,13 +556,52 @@ app.post(
         ) {
           throw new Error("Invalid media type.");
         }
+
+        const token = String(approvalTokens[i] || "").trim();
+        if (!token) {
+          throw new Error("Missing moderation approval token.");
+        }
+
+        const approvalRef = db.ref("moderationApprovals/" + uid + "/" + token);
+        const snap = await approvalRef.once("value");
+        const approval = snap.val();
+
+        if (
+          !approval ||
+          approval.mediaUrl !== mediaUrls[i] ||
+          approval.mediaType !== mediaTypes[i] ||
+          Number(approval.expiresAt || 0) < now
+        ) {
+          throw new Error("Invalid or expired moderation approval.");
+        }
+
+        consumedRefs.push(approvalRef);
       }
 
-      if (
-        thumbnailUrl &&
-        !validCloudinaryUrl(thumbnailUrl)
-      ) {
-        throw new Error("Invalid thumbnail URL.");
+      let thumbRef = null;
+      if (thumbnailUrl) {
+        if (!validCloudinaryUrl(thumbnailUrl)) {
+          throw new Error("Invalid thumbnail URL.");
+        }
+
+        if (!thumbnailApprovalToken) {
+          throw new Error("Missing thumbnail approval token.");
+        }
+
+        thumbRef = db.ref("moderationApprovals/" + uid + "/" + thumbnailApprovalToken);
+        const thumbSnap = await thumbRef.once("value");
+        const thumbApproval = thumbSnap.val();
+
+        if (
+          !thumbApproval ||
+          thumbApproval.mediaUrl !== thumbnailUrl ||
+          thumbApproval.mediaType !== "image" ||
+          Number(thumbApproval.expiresAt || 0) < now
+        ) {
+          throw new Error("Invalid or expired thumbnail approval.");
+        }
+
+        consumedRefs.push(thumbRef);
       }
 
       // Check caption again before publishing
@@ -580,6 +651,13 @@ app.post(
       }
 
       await postRef.set(post);
+
+      // Consume one-time approvals after successful publish
+      for (const ref of consumedRefs) {
+        try {
+          await ref.remove();
+        } catch (ignored) {}
+      }
 
       return res.json({
         success: true,
