@@ -1,9 +1,20 @@
+
 const express = require("express");
 const admin = require("firebase-admin");
+const OpenAI = require("openai");
+const multer = require("multer");
+const crypto = require("crypto");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawn } = require("child_process");
+const ffmpegPath = require("ffmpeg-static");
 
 const app = express();
-app.use(express.json({ limit: "1mb" }));
 
+app.use(express.json({ limit: "2mb" }));
+
+// Firebase Admin
 const serviceAccount = JSON.parse(
   process.env.FIREBASE_SERVICE_ACCOUNT
 );
@@ -15,6 +26,30 @@ admin.initializeApp({
 });
 
 const db = admin.database();
+
+// OpenAI moderation
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY
+});
+
+// Cloudinary credentials
+const CLOUD_NAME = "a5va7jaw";
+const CLOUD_API_KEY = process.env.CLOUDINARY_API_KEY;
+const CLOUD_API_SECRET = process.env.CLOUDINARY_API_SECRET;
+
+// Upload limits
+const MAX_FILE_SIZE = 15 * 1024 * 1024;
+const MAX_VIDEO_SECONDS = 60;
+const MAX_VIDEO_FRAMES = 5;
+
+// Multer
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_FILE_SIZE,
+    files: 1
+  }
+});
 
 app.get("/", (req, res) => {
   res.send("FunChat Server is running");
@@ -28,27 +63,42 @@ async function verifyUser(req) {
     throw new Error("Authentication token missing");
   }
 
-  const token = header.substring(7);
-  return await admin.auth().verifyIdToken(token);
+  return await admin.auth().verifyIdToken(
+    header.substring(7)
+  );
 }
 
-// Only accept media hosted in our Cloudinary account
+// Authentication middleware
+async function requireAuth(req, res, next) {
+  try {
+    req.user = await verifyUser(req);
+    next();
+  } catch (error) {
+    res.status(401).json({
+      success: false,
+      error: "Please login again."
+    });
+  }
+}
+
+// Validate Cloudinary URL
 function validCloudinaryUrl(url) {
   if (typeof url !== "string") return false;
 
   try {
     const parsed = new URL(url);
+
     return (
       parsed.protocol === "https:" &&
       parsed.hostname === "res.cloudinary.com" &&
-      parsed.pathname.startsWith("/a5va7jaw/")
+      parsed.pathname.startsWith("/" + CLOUD_NAME + "/")
     );
   } catch (e) {
     return false;
   }
 }
 
-// Check accepted friendship from both sides
+// Check accepted friendship
 async function areFriends(uid1, uid2) {
   if (uid1 === uid2) return true;
 
@@ -62,6 +112,492 @@ async function areFriends(uid1, uid2) {
 
   return first.exists() && second.exists();
 }
+
+// Check required server configuration
+function checkModerationConfig() {
+  if (!process.env.OPENAI_API_KEY) {
+    throw new Error("AI moderation is not configured.");
+  }
+
+  if (!CLOUD_API_KEY || !CLOUD_API_SECRET) {
+    throw new Error("Cloudinary server credentials are missing.");
+  }
+
+  if (!ffmpegPath) {
+    throw new Error("Video processing is unavailable.");
+  }
+}
+
+// OpenAI text and image moderation
+async function moderateContent(caption, imageBuffers) {
+  checkModerationConfig();
+
+  const input = [];
+
+  if (caption && caption.trim()) {
+    input.push({
+      type: "text",
+      text: caption.trim()
+    });
+  }
+
+  for (const imageBuffer of imageBuffers || []) {
+    input.push({
+      type: "image_url",
+      image_url: {
+        url:
+          "data:image/jpeg;base64," +
+          imageBuffer.toString("base64")
+      }
+    });
+  }
+
+  if (input.length === 0) {
+    return;
+  }
+
+  const result = await openai.moderations.create({
+    model: "omni-moderation-latest",
+    input: input
+  });
+
+  const moderation = result.results &&
+    result.results[0];
+
+  if (!moderation) {
+    throw new Error("AI moderation returned no result.");
+  }
+
+  if (moderation.flagged) {
+    throw new Error(
+      "This content is not allowed on FunChat."
+    );
+  }
+}
+
+// Run FFmpeg and collect output
+function runProcess(command, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args);
+
+    const stdout = [];
+    const stderr = [];
+
+    child.stdout.on("data", data => stdout.push(data));
+    child.stderr.on("data", data => stderr.push(data));
+
+    child.on("error", reject);
+
+    child.on("close", code => {
+      resolve({
+        code: code,
+        stdout: Buffer.concat(stdout),
+        stderr: Buffer.concat(stderr).toString("utf8")
+      });
+    });
+  });
+}
+
+// Extract video duration
+async function getVideoDuration(filePath) {
+  const result = await runProcess(
+    ffmpegPath,
+    ["-i", filePath]
+  );
+
+  const match = result.stderr.match(
+    /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/
+  );
+
+  if (!match) {
+    throw new Error("Unable to read video duration.");
+  }
+
+  const duration =
+    Number(match[1]) * 3600 +
+    Number(match[2]) * 60 +
+    Number(match[3]);
+
+  if (
+    !Number.isFinite(duration) ||
+    duration <= 0 ||
+    duration > MAX_VIDEO_SECONDS
+  ) {
+    throw new Error(
+      "Video must be 60 seconds or shorter."
+    );
+  }
+
+  return duration;
+}
+
+// Extract selected frames from video
+async function extractVideoFrames(videoBuffer) {
+  const tempFile = path.join(
+    os.tmpdir(),
+    "funchat_" + crypto.randomUUID() + ".mp4"
+  );
+
+  try {
+    fs.writeFileSync(tempFile, videoBuffer);
+
+    const duration = await getVideoDuration(tempFile);
+
+    const frames = [];
+
+    for (let i = 0; i < MAX_VIDEO_FRAMES; i++) {
+      const seconds =
+        duration * ((i + 0.5) / MAX_VIDEO_FRAMES);
+
+      const result = await runProcess(
+        ffmpegPath,
+        [
+          "-ss", String(seconds),
+          "-i", tempFile,
+          "-frames:v", "1",
+          "-vf", "scale=512:-2",
+          "-f", "image2pipe",
+          "-vcodec", "mjpeg",
+          "pipe:1"
+        ]
+      );
+
+      if (
+        result.code !== 0 ||
+        !result.stdout ||
+        result.stdout.length === 0
+      ) {
+        throw new Error(
+          "Unable to extract video frames."
+        );
+      }
+
+      frames.push(result.stdout);
+    }
+
+    return frames;
+
+  } finally {
+    try {
+      if (fs.existsSync(tempFile)) {
+        fs.unlinkSync(tempFile);
+      }
+    } catch (ignored) {}
+  }
+}
+
+// Validate basic media file signatures
+function validateMediaFile(file, mediaType) {
+  if (!file || !file.buffer) {
+    throw new Error("Media file is missing.");
+  }
+
+  const b = file.buffer;
+
+  if (mediaType === "image") {
+    const jpeg =
+      b.length >= 3 &&
+      b[0] === 0xff &&
+      b[1] === 0xd8 &&
+      b[2] === 0xff;
+
+    const png =
+      b.length >= 8 &&
+      b[0] === 0x89 &&
+      b[1] === 0x50 &&
+      b[2] === 0x4e &&
+      b[3] === 0x47;
+
+    const webp =
+      b.length >= 12 &&
+      b.toString("ascii", 0, 4) === "RIFF" &&
+      b.toString("ascii", 8, 12) === "WEBP";
+
+    if (!jpeg && !png && !webp) {
+      throw new Error("Invalid image file.");
+    }
+
+  } else if (mediaType === "video") {
+    const mp4 =
+      b.length >= 12 &&
+      b.toString("ascii", 4, 8) === "ftyp";
+
+    const webm =
+      b.length >= 4 &&
+      b[0] === 0x1a &&
+      b[1] === 0x45 &&
+      b[2] === 0xdf &&
+      b[3] === 0xa3;
+
+    if (!mp4 && !webm) {
+      throw new Error("Invalid video file.");
+    }
+
+  } else {
+    throw new Error("Unsupported media type.");
+  }
+}
+
+// Create Cloudinary signature
+function createCloudinarySignature(params) {
+  const keys = Object.keys(params).sort();
+
+  const signString = keys
+    .map(key => key + "=" + params[key])
+    .join("&");
+
+  return crypto
+    .createHash("sha1")
+    .update(signString + CLOUD_API_SECRET)
+    .digest("hex");
+}
+
+// Upload approved media to Cloudinary
+async function uploadToCloudinary(file, mediaType) {
+  checkModerationConfig();
+
+  const resourceType =
+    mediaType === "video" ? "video" : "image";
+
+  const timestamp = Math.floor(Date.now() / 1000);
+
+  const params = {
+    folder: "funchat",
+    timestamp: timestamp
+  };
+
+  const signature =
+    createCloudinarySignature(params);
+
+  const form = new FormData();
+
+  form.append(
+    "file",
+    new Blob([file.buffer], {
+      type: file.mimetype || "application/octet-stream"
+    }),
+    file.originalname || "funchat_media"
+  );
+
+  form.append("api_key", CLOUD_API_KEY);
+  form.append("timestamp", String(timestamp));
+  form.append("folder", "funchat");
+  form.append("signature", signature);
+
+  const response = await fetch(
+    "https://api.cloudinary.com/v1_1/" +
+      CLOUD_NAME + "/" + resourceType + "/upload",
+    {
+      method: "POST",
+      body: form
+    }
+  );
+
+  const data = await response.json();
+
+  if (!response.ok || !data.secure_url) {
+    console.error("Cloudinary upload error:", data);
+
+    throw new Error("Cloudinary upload failed.");
+  }
+
+  if (!validCloudinaryUrl(data.secure_url)) {
+    throw new Error("Invalid Cloudinary response.");
+  }
+
+  return data.secure_url;
+}
+
+// Moderate first, upload second
+app.post(
+  "/moderate-upload",
+  requireAuth,
+  upload.single("file"),
+  async (req, res) => {
+    try {
+      const mediaType = String(
+        req.body.mediaType || ""
+      ).toLowerCase();
+
+      const caption = String(
+        req.body.caption || ""
+      );
+
+      if (caption.length > 2000) {
+        return res.status(400).json({
+          success: false,
+          error: "Caption is too long."
+        });
+      }
+
+      validateMediaFile(req.file, mediaType);
+
+      let frames = [];
+
+      if (mediaType === "image") {
+        frames = [req.file.buffer];
+      } else {
+        frames = await extractVideoFrames(
+          req.file.buffer
+        );
+      }
+
+      // No upload before successful moderation
+      await moderateContent(caption, frames);
+
+      const secureUrl = await uploadToCloudinary(
+        req.file,
+        mediaType
+      );
+
+      return res.json({
+        success: true,
+        approved: true,
+        mediaUrl: secureUrl,
+        mediaType: mediaType
+      });
+
+    } catch (error) {
+      console.error("Moderation/upload error:", error);
+
+      return res.status(400).json({
+        success: false,
+        approved: false,
+        error:
+          error.message ||
+          "Safety check or upload failed."
+      });
+    }
+  }
+);
+
+// Publish approved post into the existing feedPosts path
+app.post(
+  "/publish-feed-post",
+  requireAuth,
+  async (req, res) => {
+    try {
+      const uid = req.user.uid;
+
+      const mediaUrls = req.body.mediaUrls;
+      const mediaTypes = req.body.mediaTypes;
+
+      const caption = String(
+        req.body.caption || ""
+      );
+
+      const fantasyFlag =
+        req.body.isFantasy === true;
+
+      const thumbnailUrl = String(
+        req.body.thumbnailUrl || ""
+      );
+
+      if (
+        !Array.isArray(mediaUrls) ||
+        !Array.isArray(mediaTypes) ||
+        mediaUrls.length === 0 ||
+        mediaUrls.length !== mediaTypes.length ||
+        mediaUrls.length > 10
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid post media."
+        });
+      }
+
+      if (caption.length > 2000) {
+        return res.status(400).json({
+          success: false,
+          error: "Caption is too long."
+        });
+      }
+
+      for (let i = 0; i < mediaUrls.length; i++) {
+        if (!validCloudinaryUrl(mediaUrls[i])) {
+          throw new Error("Invalid media URL.");
+        }
+
+        if (
+          mediaTypes[i] !== "image" &&
+          mediaTypes[i] !== "video"
+        ) {
+          throw new Error("Invalid media type.");
+        }
+      }
+
+      if (
+        thumbnailUrl &&
+        !validCloudinaryUrl(thumbnailUrl)
+      ) {
+        throw new Error("Invalid thumbnail URL.");
+      }
+
+      // Check caption again before publishing
+      await moderateContent(caption, []);
+
+      const profileSnapshot = await db
+        .ref("publicProfiles/" + uid)
+        .once("value");
+
+      const profile = profileSnapshot.val() || {};
+
+      const postRef = db.ref("feedPosts").push();
+      const postId = postRef.key;
+      const createdAt = Date.now();
+
+      const items = [];
+
+      for (let i = 0; i < mediaUrls.length; i++) {
+        items.push({
+          url: mediaUrls[i],
+          mediaUrl: mediaUrls[i],
+          type: mediaTypes[i],
+          mediaType: mediaTypes[i]
+        });
+      }
+
+      const post = {
+        postId: postId,
+        uid: uid,
+        fullName: profile.fullName || "FunChat User",
+        username: profile.username || "",
+        profilePhotoUrl: profile.profilePhotoUrl || "",
+        mediaUrl: mediaUrls[0],
+        mediaType: mediaTypes[0],
+        mediaUrls: mediaUrls,
+        mediaTypes: mediaTypes,
+        mediaItems: items,
+        caption: caption,
+        isFantasy: fantasyFlag,
+        fantasy: fantasyFlag,
+        category: fantasyFlag ? "fantasy" : "",
+        createdAt: createdAt
+      };
+
+      if (thumbnailUrl) {
+        post.thumbnailUrl = thumbnailUrl;
+      }
+
+      await postRef.set(post);
+
+      return res.json({
+        success: true,
+        postId: postId,
+        post: post
+      });
+
+    } catch (error) {
+      console.error("Publish feed post error:", error);
+
+      return res.status(400).json({
+        success: false,
+        error: error.message ||
+          "Unable to publish post."
+      });
+    }
+  }
+);
 
 // Send incoming call notification
 app.post("/send-incoming-call", async (req, res) => {
@@ -127,7 +663,7 @@ app.post("/send-incoming-call", async (req, res) => {
   }
 });
 
-// Notify receiver when caller ends the call
+// Notify receiver when caller ends call
 app.post("/send-call-ended", async (req, res) => {
   try {
     const { callId } = req.body;
@@ -194,94 +730,12 @@ app.post("/send-call-ended", async (req, res) => {
   }
 });
 
-// Create a post and distribute it to accepted friends
-app.post("/create-post", async (req, res) => {
-  try {
-    const user = await verifyUser(req);
-    const uid = user.uid;
-
-    const {
-      mediaUrl,
-      mediaType,
-      caption
-    } = req.body;
-
-    if (!mediaUrl || !validCloudinaryUrl(mediaUrl)) {
-      return res.status(400).json({
-        error: "Invalid Cloudinary media URL"
-      });
-    }
-
-    if (mediaType !== "image" && mediaType !== "video") {
-      return res.status(400).json({
-        error: "Media type must be image or video"
-      });
-    }
-
-    if (caption && String(caption).length > 2000) {
-      return res.status(400).json({
-        error: "Caption is too long"
-      });
-    }
-
-    const profileSnapshot = await db
-      .ref("publicProfiles/" + uid)
-      .once("value");
-
-    const profile = profileSnapshot.val() || {};
-
-    const postId = db.ref("posts").push().key;
-    const createdAt = Date.now();
-
-    const post = {
-      postId: postId,
-      uid: uid,
-      fullName: profile.fullName || "FunChat User",
-      username: profile.username || "",
-      profilePhotoUrl: profile.profilePhotoUrl || "",
-      mediaUrl: mediaUrl,
-      mediaType: mediaType,
-      caption: String(caption || ""),
-      createdAt: createdAt
-    };
-
-    const friendsSnapshot = await db
-      .ref("friends/" + uid)
-      .once("value");
-
-    const friendData = friendsSnapshot.val() || {};
-    const updates = {};
-
-    // Save the post in the owner's feed
-    updates["posts/" + postId] = post;
-    updates["userFeeds/" + uid + "/" + postId] = post;
-
-    // Distribute only to mutual accepted friends
-    const friendIds = Object.keys(friendData);
-
-    for (const friendUid of friendIds) {
-      if (await areFriends(uid, friendUid)) {
-        updates[
-          "userFeeds/" + friendUid + "/" + postId
-        ] = post;
-      }
-    }
-
-    await db.ref().update(updates);
-
-    res.json({
-      success: true,
-      postId: postId,
-      sharedWith: friendIds.length
-    });
-
-  } catch (error) {
-    console.error("Create post error:", error);
-
-    res.status(401).json({
-      error: error.message
-    });
-  }
+// Legacy endpoint disabled to prevent unmoderated publishing
+app.post("/create-post", requireAuth, (req, res) => {
+  res.status(410).json({
+    success: false,
+    error: "Please use the moderated FunChat publishing system."
+  });
 });
 
 // Get only the logged-in user's feed
@@ -317,7 +771,7 @@ app.get("/get-feed", async (req, res) => {
   }
 });
 
-// Update profile photo URL in both public and private profiles
+// Update profile photo
 app.post("/update-profile-photo", async (req, res) => {
   try {
     const user = await verifyUser(req);
@@ -367,7 +821,6 @@ app.post("/update-profile-photo", async (req, res) => {
 
     console.log("PROFILE PHOTO SAVED:", {
       uid: uid,
-      profilePhotoUrl: profilePhotoUrl,
       updatedAt: updatedAt
     });
 
@@ -386,8 +839,22 @@ app.post("/update-profile-photo", async (req, res) => {
   }
 });
 
+// Upload error handler
+app.use((error, req, res, next) => {
+  console.error("Server request error:", error);
+
+  res.status(400).json({
+    success: false,
+    error:
+      error.message ||
+      "Request failed."
+  });
+});
+
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
   console.log("FunChat Server running on port " + PORT);
+  console.log("AI moderation route enabled");
+  console.log("Cloudinary server upload enabled");
 });
