@@ -41,12 +41,28 @@ const MAX_FILE_SIZE = 15 * 1024 * 1024;
 const MAX_VIDEO_SECONDS = 60;
 const MAX_VIDEO_FRAMES = 5;
 
+// In-memory moderation approval store
+const moderationApprovals = new Map();
+
+// Periodic cleanup for expired in-memory approvals
+setInterval(() => {
+  const now = Date.now();
+  for (const [token, approval] of moderationApprovals.entries()) {
+    if (!approval || approval.expiresAt <= now) {
+      moderationApprovals.delete(token);
+    }
+  }
+}, 5 * 60 * 1000);
+
 // Multer
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
     fileSize: MAX_FILE_SIZE,
-    files: 1
+    files: 1,
+    fields: 2,
+    fieldSize: 64 * 1024,
+    parts: 3
   }
 });
 
@@ -90,9 +106,16 @@ function validCloudinaryUrl(url) {
     return (
       parsed.protocol === "https:" &&
       parsed.hostname === "res.cloudinary.com" &&
-      parsed.pathname.startsWith("/" + CLOUD_NAME + "/")
+      parsed.port === "" &&
+      parsed.username === "" &&
+      parsed.password === "" &&
+      parsed.search === "" &&
+      parsed.hash === "" &&
+      /^\/a5va7jaw\/(image|video)\/upload\/.+/.test(
+        parsed.pathname
+      )
     );
-  } catch (e) {
+  } catch (error) {
     return false;
   }
 }
@@ -127,6 +150,38 @@ function checkModerationConfig() {
   }
 }
 
+// Detect image MIME type from buffer magic bytes
+function detectImageMimeType(buffer) {
+  if (
+    buffer.length >= 3 &&
+    buffer[0] === 0xff &&
+    buffer[1] === 0xd8 &&
+    buffer[2] === 0xff
+  ) {
+    return "image/jpeg";
+  }
+
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    return "image/png";
+  }
+
+  if (
+    buffer.length >= 12 &&
+    buffer.toString("ascii", 0, 4) === "RIFF" &&
+    buffer.toString("ascii", 8, 12) === "WEBP"
+  ) {
+    return "image/webp";
+  }
+
+  throw new Error("Unsupported image format.");
+}
+
 // OpenAI text and image moderation
 async function moderateContent(caption, imageBuffers) {
   checkModerationConfig();
@@ -141,53 +196,130 @@ async function moderateContent(caption, imageBuffers) {
   }
 
   for (const imageBuffer of imageBuffers || []) {
+    const mimeType = detectImageMimeType(imageBuffer);
+
     input.push({
       type: "image_url",
       image_url: {
         url:
-          "data:image/jpeg;base64," +
+          "data:" +
+          mimeType +
+          ";base64," +
           imageBuffer.toString("base64")
       }
     });
   }
 
-  if (input.length === 0) {
-    return;
-  }
+  if (input.length === 0) return;
 
   const result = await openai.moderations.create({
     model: "omni-moderation-latest",
     input: input
   });
 
-  const moderation = result.results &&
-    result.results[0];
+  const results =
+    result && Array.isArray(result.results)
+      ? result.results
+      : [];
 
-  if (!moderation) {
-    throw new Error("AI moderation returned no result.");
+  if (results.length !== input.length) {
+    throw new Error("AI moderation response is incomplete.");
   }
 
-  if (moderation.flagged) {
+  if (
+    results.some(
+      item => !item || typeof item.flagged !== "boolean"
+    )
+  ) {
+    throw new Error("AI moderation response is invalid.");
+  }
+
+  if (results.some(item => item.flagged)) {
     throw new Error(
       "This content is not allowed on FunChat."
     );
   }
 }
 
-// Run FFmpeg and collect output
-function runProcess(command, args) {
+// Run FFmpeg safely with timeout and output limits
+function runProcess(
+  command,
+  args,
+  timeoutMs = 20000,
+  maxOutputBytes = 8 * 1024 * 1024
+) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args);
+    let child;
+
+    try {
+      child = spawn(command, args, {
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
 
     const stdout = [];
     const stderr = [];
 
-    child.stdout.on("data", data => stdout.push(data));
-    child.stderr.on("data", data => stderr.push(data));
+    let stdoutSize = 0;
+    let stderrSize = 0;
+    let settled = false;
 
-    child.on("error", reject);
+    const timer = setTimeout(() => {
+      if (settled) return;
+
+      settled = true;
+      child.kill("SIGKILL");
+      reject(new Error("Video processing timed out."));
+    }, timeoutMs);
+
+    function fail(error) {
+      if (settled) return;
+
+      settled = true;
+      clearTimeout(timer);
+      child.kill("SIGKILL");
+      reject(error);
+    }
+
+    child.stdout.on("data", data => {
+      if (settled) return;
+
+      stdoutSize += data.length;
+
+      if (stdoutSize > maxOutputBytes) {
+        fail(new Error("Video processing output is too large."));
+        return;
+      }
+
+      stdout.push(data);
+    });
+
+    child.stderr.on("data", data => {
+      if (settled) return;
+
+      stderrSize += data.length;
+
+      if (stderrSize > 1024 * 1024) {
+        fail(new Error("Video processing log is too large."));
+        return;
+      }
+
+      stderr.push(data);
+    });
+
+    child.on("error", error => {
+      fail(error);
+    });
 
     child.on("close", code => {
+      if (settled) return;
+
+      settled = true;
+      clearTimeout(timer);
+
       resolve({
         code: code,
         stdout: Buffer.concat(stdout),
@@ -201,7 +333,13 @@ function runProcess(command, args) {
 async function getVideoDuration(filePath) {
   const result = await runProcess(
     ffmpegPath,
-    ["-i", filePath]
+    [
+      "-nostdin",
+      "-hide_banner",
+      "-i", filePath
+    ],
+    15000,
+    1024 * 1024
   );
 
   const match = result.stderr.match(
@@ -232,16 +370,26 @@ async function getVideoDuration(filePath) {
 
 // Extract selected frames from video
 async function extractVideoFrames(videoBuffer) {
+  const isWebM =
+    videoBuffer.length >= 4 &&
+    videoBuffer[0] === 0x1a &&
+    videoBuffer[1] === 0x45 &&
+    videoBuffer[2] === 0xdf &&
+    videoBuffer[3] === 0xa3;
+
+  const extension = isWebM ? ".webm" : ".mp4";
+
   const tempFile = path.join(
     os.tmpdir(),
-    "funchat_" + crypto.randomUUID() + ".mp4"
+    "funchat_" + crypto.randomUUID() + extension
   );
 
   try {
-    fs.writeFileSync(tempFile, videoBuffer);
+    fs.writeFileSync(tempFile, videoBuffer, {
+      flag: "wx"
+    });
 
     const duration = await getVideoDuration(tempFile);
-
     const frames = [];
 
     for (let i = 0; i < MAX_VIDEO_FRAMES; i++) {
@@ -251,6 +399,8 @@ async function extractVideoFrames(videoBuffer) {
       const result = await runProcess(
         ffmpegPath,
         [
+          "-nostdin",
+          "-v", "error",
           "-ss", String(seconds),
           "-i", tempFile,
           "-frames:v", "1",
@@ -258,7 +408,9 @@ async function extractVideoFrames(videoBuffer) {
           "-f", "image2pipe",
           "-vcodec", "mjpeg",
           "pipe:1"
-        ]
+        ],
+        20000,
+        4 * 1024 * 1024
       );
 
       if (
@@ -274,8 +426,11 @@ async function extractVideoFrames(videoBuffer) {
       frames.push(result.stdout);
     }
 
-    return frames;
+    if (frames.length !== MAX_VIDEO_FRAMES) {
+      throw new Error("Video moderation is incomplete.");
+    }
 
+    return frames;
   } finally {
     try {
       if (fs.existsSync(tempFile)) {
@@ -315,7 +470,6 @@ function validateMediaFile(file, mediaType) {
     if (!jpeg && !png && !webp) {
       throw new Error("Invalid image file.");
     }
-
   } else if (mediaType === "video") {
     const mp4 =
       b.length >= 12 &&
@@ -331,7 +485,6 @@ function validateMediaFile(file, mediaType) {
     if (!mp4 && !webm) {
       throw new Error("Invalid video file.");
     }
-
   } else {
     throw new Error("Unsupported media type.");
   }
@@ -407,65 +560,100 @@ async function uploadToCloudinary(file, mediaType) {
   return data.secure_url;
 }
 
-// Create and save one-time moderation approval
+// Create one-time moderation approval in memory
 async function createModerationApproval(uid, mediaUrl, mediaType) {
   const token = crypto.randomUUID();
 
-  const approval = {
+  moderationApprovals.set(token, {
+    uid: uid,
     mediaUrl: mediaUrl,
     mediaType: mediaType,
     expiresAt: Date.now() + (30 * 60 * 1000)
-  };
-
-  await db
-    .ref("moderationApprovals/" + uid + "/" + token)
-    .set(approval);
+  });
 
   return token;
 }
 
-async function consumeModerationApprovals(
+// Verify and consume one-time moderation approvals
+function consumeModerationApprovals(
   uid,
   mediaUrls,
   mediaTypes,
   approvalTokens
 ) {
-  const approvalsRef = db.ref(
-    "moderationApprovals/" + uid
-  );
+  if (
+    !uid ||
+    !Array.isArray(mediaUrls) ||
+    !Array.isArray(mediaTypes) ||
+    !Array.isArray(approvalTokens)
+  ) {
+    return false;
+  }
 
-  const result = await approvalsRef.transaction(
-    (current) => {
-      if (!current) return;
+  if (
+    mediaUrls.length === 0 ||
+    mediaUrls.length > 10 ||
+    mediaUrls.length !== mediaTypes.length ||
+    mediaUrls.length !== approvalTokens.length
+  ) {
+    return false;
+  }
 
-      const now = Date.now();
+  if (
+    new Set(approvalTokens).size !== approvalTokens.length
+  ) {
+    return false;
+  }
 
-      for (let i = 0; i < approvalTokens.length; i++) {
-        const token = approvalTokens[i];
-        const approval = current[token];
+  const now = Date.now();
+  const approvalsToConsume = [];
 
-        if (
-          !approval ||
-          approval.expiresAt <= now ||
-          approval.mediaUrl !== mediaUrls[i] ||
-          approval.mediaType !== mediaTypes[i]
-        ) {
-          return;
-        }
-      }
+  for (let i = 0; i < approvalTokens.length; i++) {
+    const token = approvalTokens[i];
 
-      // Consume all tokens together
-      for (const token of approvalTokens) {
-        delete current[token];
-      }
+    if (
+      typeof token !== "string" ||
+      !/^[0-9a-f-]{36}$/i.test(token)
+    ) {
+      return false;
+    }
 
-      return current;
-    },
-    undefined,
-    false
-  );
+    if (
+      typeof mediaUrls[i] !== "string" ||
+      !validCloudinaryUrl(mediaUrls[i])
+    ) {
+      return false;
+    }
 
-  return result.committed;
+    if (
+      mediaTypes[i] !== "image" &&
+      mediaTypes[i] !== "video"
+    ) {
+      return false;
+    }
+
+    const approval = moderationApprovals.get(token);
+
+    if (
+      !approval ||
+      approval.uid !== uid ||
+      approval.mediaUrl !== mediaUrls[i] ||
+      approval.mediaType !== mediaTypes[i] ||
+      !Number.isFinite(approval.expiresAt) ||
+      approval.expiresAt <= now
+    ) {
+      return false;
+    }
+
+    approvalsToConsume.push(token);
+  }
+
+  // Consume all tokens only after every token passes.
+  for (const token of approvalsToConsume) {
+    moderationApprovals.delete(token);
+  }
+
+  return true;
 }
 
 // Moderate first, upload second
@@ -487,6 +675,27 @@ app.post(
         return res.status(400).json({
           success: false,
           error: "Caption is too long."
+        });
+      }
+
+      if (mediaType !== "image" && mediaType !== "video") {
+        return res.status(400).json({
+          success: false,
+          error: "Unsupported media type."
+        });
+      }
+
+      const mime = String(req.file?.mimetype || "").toLowerCase();
+      if (mediaType === "image" && mime && !mime.startsWith("image/")) {
+        return res.status(400).json({
+          success: false,
+          error: "File type does not match image."
+        });
+      }
+      if (mediaType === "video" && mime && !mime.startsWith("video/")) {
+        return res.status(400).json({
+          success: false,
+          error: "File type does not match video."
         });
       }
 
@@ -523,7 +732,6 @@ app.post(
         mediaType: mediaType,
         approvalToken: approvalToken
       });
-
     } catch (error) {
       console.error("Moderation/upload error:", error);
 
@@ -548,28 +756,29 @@ app.post(
 
       const mediaUrls = req.body.mediaUrls;
       const mediaTypes = req.body.mediaTypes;
+      const approvalTokens = req.body.approvalTokens;
 
       const caption = String(
         req.body.caption || ""
-      );
+      ).trim();
 
       const fantasyFlag =
         req.body.isFantasy === true;
 
       const thumbnailUrl = String(
         req.body.thumbnailUrl || ""
-      );
+      ).trim();
       const thumbnailApprovalToken = String(
         req.body.thumbnailApprovalToken || ""
-      );
+      ).trim();
 
       if (
         !Array.isArray(mediaUrls) ||
         !Array.isArray(mediaTypes) ||
-        !Array.isArray(req.body.approvalTokens) ||
+        !Array.isArray(approvalTokens) ||
         mediaUrls.length === 0 ||
         mediaUrls.length !== mediaTypes.length ||
-        mediaUrls.length !== req.body.approvalTokens.length ||
+        mediaUrls.length !== approvalTokens.length ||
         mediaUrls.length > 10
       ) {
         return res.status(400).json({
@@ -578,7 +787,12 @@ app.post(
         });
       }
 
-      const approvalTokens = req.body.approvalTokens;
+      if (new Set(approvalTokens).size !== approvalTokens.length) {
+        return res.status(400).json({
+          success: false,
+          error: "Duplicate moderation approval tokens are not allowed."
+        });
+      }
 
       for (const token of approvalTokens) {
         if (
@@ -599,8 +813,6 @@ app.post(
         });
       }
 
-      const now = Date.now();
-
       for (let i = 0; i < mediaUrls.length; i++) {
         if (!validCloudinaryUrl(mediaUrls[i])) {
           throw new Error("Invalid media URL.");
@@ -614,34 +826,11 @@ app.post(
         }
       }
 
-      let thumbRef = null;
-      if (thumbnailUrl) {
-        if (!validCloudinaryUrl(thumbnailUrl)) {
-          throw new Error("Invalid thumbnail URL.");
-        }
-
-        if (
-          typeof thumbnailApprovalToken !== "string" ||
-          !/^[0-9a-f-]{36}$/i.test(thumbnailApprovalToken)
-        ) {
-          return res.status(400).json({
-            success: false,
-            error: "Invalid thumbnail approval token."
-          });
-        }
-
-        thumbRef = db.ref("moderationApprovals/" + uid + "/" + thumbnailApprovalToken);
-        const thumbSnap = await thumbRef.once("value");
-        const thumbApproval = thumbSnap.val();
-
-        if (
-          !thumbApproval ||
-          thumbApproval.mediaUrl !== thumbnailUrl ||
-          thumbApproval.mediaType !== "image" ||
-          Number(thumbApproval.expiresAt || 0) < now
-        ) {
-          throw new Error("Invalid or expired thumbnail approval.");
-        }
+      if (thumbnailUrl || thumbnailApprovalToken) {
+        return res.status(400).json({
+          success: false,
+          error: "Separate thumbnail uploads are not supported."
+        });
       }
 
       // Check caption again before publishing
@@ -672,16 +861,12 @@ app.post(
       const postId = postRef.key;
       const createdAt = Date.now();
 
-      const items = [];
-
-      for (let i = 0; i < mediaUrls.length; i++) {
-        items.push({
-          url: mediaUrls[i],
-          mediaUrl: mediaUrls[i],
-          type: mediaTypes[i],
-          mediaType: mediaTypes[i]
-        });
-      }
+      const items = mediaUrls.map((url, i) => ({
+        url: url,
+        mediaUrl: url,
+        type: mediaTypes[i],
+        mediaType: mediaTypes[i]
+      }));
 
       const post = {
         postId: postId,
@@ -701,25 +886,13 @@ app.post(
         createdAt: createdAt
       };
 
-      if (thumbnailUrl) {
-        post.thumbnailUrl = thumbnailUrl;
-      }
-
       await postRef.set(post);
-
-      // Consume thumbnail approval after successful publish
-      if (thumbRef) {
-        try {
-          await thumbRef.remove();
-        } catch (ignored) {}
-      }
 
       return res.json({
         success: true,
         postId: postId,
         post: post
       });
-
     } catch (error) {
       console.error("Publish feed post error:", error);
 
@@ -786,7 +959,6 @@ app.post("/send-incoming-call", async (req, res) => {
       success: true,
       messageId: messageId
     });
-
   } catch (error) {
     console.error("Incoming call error:", error);
 
@@ -853,7 +1025,6 @@ app.post("/send-call-ended", async (req, res) => {
       success: true,
       messageId: messageId
     });
-
   } catch (error) {
     console.error("Call ended notification error:", error);
 
@@ -894,7 +1065,6 @@ app.get("/get-feed", async (req, res) => {
       success: true,
       posts: posts
     });
-
   } catch (error) {
     console.error("Get feed error:", error);
 
@@ -962,7 +1132,6 @@ app.post("/update-profile-photo", async (req, res) => {
       uid: uid,
       profilePhotoUrl: profilePhotoUrl
     });
-
   } catch (error) {
     console.error("Profile photo error:", error);
 
@@ -972,15 +1141,20 @@ app.post("/update-profile-photo", async (req, res) => {
   }
 });
 
-// Upload error handler
+// Express error handler (after all routes, before app.listen)
 app.use((error, req, res, next) => {
-  console.error("Server request error:", error);
+  console.error("Server request error:", error.message);
 
-  res.status(400).json({
+  if (error instanceof multer.MulterError) {
+    return res.status(400).json({
+      success: false,
+      error: "File upload limit exceeded or invalid upload."
+    });
+  }
+
+  return res.status(500).json({
     success: false,
-    error:
-      error.message ||
-      "Request failed."
+    error: "Something went wrong. Please try again."
   });
 });
 
