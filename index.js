@@ -837,7 +837,7 @@ app.post(
       await moderateContent(caption, []);
 
       // Consume one-time moderation approvals
-      const tokensConsumed = await consumeModerationApprovals(
+      const tokensConsumed = consumeModerationApprovals(
         uid,
         mediaUrls,
         mediaTypes,
@@ -1143,7 +1143,11 @@ app.post("/update-profile-photo", async (req, res) => {
 
 // Express error handler (after all routes, before app.listen)
 app.use((error, req, res, next) => {
-  console.error("Server request error:", error.message);
+  console.error("UPLOAD ERROR DETAILS:", {
+    message: error.message,
+    code: error.code,
+    field: error.field
+  });
 
   if (error instanceof multer.MulterError) {
     return res.status(400).json({
