@@ -56,14 +56,13 @@ setInterval(() => {
 
 // Multer
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: MAX_FILE_SIZE,
-    files: 1,
-    fields: 2,
-    fieldSize: 64 * 1024,
-    parts: 3
-  }
+    storage: multer.memoryStorage(),
+    limits: {
+        fileSize: MAX_FILE_SIZE,
+        files: 1,
+        fields: 2,
+        fieldSize: 64 * 1024
+    }
 });
 
 app.get("/", (req, res) => {
