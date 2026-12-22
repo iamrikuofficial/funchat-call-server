@@ -1143,23 +1143,27 @@ app.post("/update-profile-photo", async (req, res) => {
 
 // Express error handler (after all routes, before app.listen)
 app.use((error, req, res, next) => {
-  console.error("UPLOAD ERROR DETAILS:", {
-    message: error.message,
-    code: error.code,
-    field: error.field
-  });
-
-  if (error instanceof multer.MulterError) {
-    return res.status(400).json({
-      success: false,
-      error: "File upload limit exceeded or invalid upload."
+    console.error("UPLOAD ERROR DETAILS:", {
+        message: error.message,
+        code: error.code,
+        field: error.field,
+        contentType: req.headers["content-type"],
+        contentLength: req.headers["content-length"]
     });
-  }
 
-  return res.status(500).json({
-    success: false,
-    error: "Something went wrong. Please try again."
-  });
+    if (error instanceof multer.MulterError) {
+        return res.status(400).json({
+            success: false,
+            error: error.message,
+            code: error.code,
+            field: error.field
+        });
+    }
+
+    return res.status(500).json({
+        success: false,
+        error: "Something went wrong. Please try again."
+    });
 });
 
 const PORT = process.env.PORT || 3000;
