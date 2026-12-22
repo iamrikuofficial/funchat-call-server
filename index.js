@@ -181,63 +181,62 @@ function detectImageMimeType(buffer) {
   throw new Error("Unsupported image format.");
 }
 
-// OpenAI text and image moderation
+// OpenAI text and per-frame image moderation
 async function moderateContent(caption, imageBuffers) {
-  checkModerationConfig();
+    checkModerationConfig();
 
-  const input = [];
+    // 1. Caption moderation
+    if (caption && caption.trim()) {
+        const textResult = await openai.moderations.create({
+            model: "omni-moderation-latest",
+            input: caption.trim()
+        });
 
-  if (caption && caption.trim()) {
-    input.push({
-      type: "text",
-      text: caption.trim()
-    });
-  }
+        if (
+            !textResult.results ||
+            textResult.results.length !== 1 ||
+            typeof textResult.results[0].flagged !== "boolean"
+        ) {
+            throw new Error("AI text moderation response is invalid.");
+        }
 
-  for (const imageBuffer of imageBuffers || []) {
-    const mimeType = detectImageMimeType(imageBuffer);
+        if (textResult.results[0].flagged) {
+            throw new Error("This content is not allowed on FunChat.");
+        }
+    }
 
-    input.push({
-      type: "image_url",
-      image_url: {
-        url:
-          "data:" +
-          mimeType +
-          ";base64," +
-          imageBuffer.toString("base64")
-      }
-    });
-  }
+    // 2. Check every image/frame separately
+    for (const imageBuffer of imageBuffers || []) {
+        const mimeType = detectImageMimeType(imageBuffer);
 
-  if (input.length === 0) return;
+        const imageData =
+            "data:" + mimeType + ";base64," +
+            imageBuffer.toString("base64");
 
-  const result = await openai.moderations.create({
-    model: "omni-moderation-latest",
-    input: input
-  });
+        const imageResult = await openai.moderations.create({
+            model: "omni-moderation-latest",
+            input: [
+                {
+                    type: "image_url",
+                    image_url: {
+                        url: imageData
+                    }
+                }
+            ]
+        });
 
-  const results =
-    result && Array.isArray(result.results)
-      ? result.results
-      : [];
+        if (
+            !imageResult.results ||
+            imageResult.results.length !== 1 ||
+            typeof imageResult.results[0].flagged !== "boolean"
+        ) {
+            throw new Error("AI image moderation response is invalid.");
+        }
 
-  if (results.length !== input.length) {
-    throw new Error("AI moderation response is incomplete.");
-  }
-
-  if (
-    results.some(
-      item => !item || typeof item.flagged !== "boolean"
-    )
-  ) {
-    throw new Error("AI moderation response is invalid.");
-  }
-
-  if (results.some(item => item.flagged)) {
-    throw new Error(
-      "This content is not allowed on FunChat."
-    );
-  }
+        if (imageResult.results[0].flagged) {
+            throw new Error("This content is not allowed on FunChat.");
+        }
+    }
 }
 
 // Run FFmpeg safely with timeout and output limits
