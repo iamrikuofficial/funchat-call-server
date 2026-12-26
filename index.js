@@ -903,132 +903,134 @@ app.post(
   }
 );
 
-// Send incoming call notification
-app.post("/send-incoming-call", async (req, res) => {
+// Secure incoming call notification
+app.post("/send-incoming-call", requireAuth, async (req, res) => {
   try {
-    const {
-      callId,
-      callerUid,
-      callerName,
-      callType,
-      receiverUid
-    } = req.body;
+    const uid = req.user.uid;
+    const callId = String(req.body.callId || "").trim();
 
-    if (!callId || !callerUid || !receiverUid) {
-      return res.status(400).json({
-        error: "Missing call details"
-      });
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(callId)) {
+      return res.status(400).json({ success: false, error: "Invalid call ID." });
     }
 
-    const snapshot = await db
-      .ref("userFcmTokens/" + receiverUid)
-      .once("value");
+    // Load the real call record from Firebase
+    const callSnapshot = await db.ref("calls/" + callId).once("value");
+    const callData = callSnapshot.val();
 
-    const tokenData = snapshot.val();
+    if (!callData) {
+      return res.status(404).json({ success: false, error: "Call not found." });
+    }
+
+    // Only the actual caller can send this notification
+    if (callData.callerUid !== uid) {
+      return res.status(403).json({ success: false, error: "Not authorized." });
+    }
+
+    if (callData.status !== "ringing") {
+      return res.status(409).json({ success: false, error: "Call is no longer ringing." });
+    }
+
+    const receiverUid = String(callData.receiverUid || "");
+    const callType = String(callData.callType || "");
+
+    if (!receiverUid || receiverUid === uid ||
+        !["voice", "video"].includes(callType)) {
+      return res.status(400).json({ success: false, error: "Invalid call details." });
+    }
+
+    // Get caller name from trusted public profile
+    const profileSnapshot = await db.ref("publicProfiles/" + uid).once("value");
+    const profile = profileSnapshot.val() || {};
+    const callerName = String(profile.fullName || "FunChat User").substring(0, 80);
+
+    // Get receiver FCM token
+    const tokenSnapshot = await db.ref("userFcmTokens/" + receiverUid).once("value");
+    const tokenData = tokenSnapshot.val();
     const token = tokenData ? tokenData.token : null;
 
     if (!token) {
-      return res.status(404).json({
-        error: "Receiver FCM token not found"
-      });
+      return res.status(404).json({ success: false, error: "Receiver token not found." });
     }
 
     const message = {
       token: token,
       data: {
         type: "incoming_call",
-        callId: String(callId),
-        callerUid: String(callerUid),
-        callerName: String(callerName || "FunChat User"),
-        callType: String(callType || "voice")
+        callId: callId,
+        callerUid: uid,
+        callerName: callerName,
+        callType: callType
       },
-      android: {
-        priority: "high"
-      }
+      android: { priority: "high" }
     };
 
     const messageId = await admin.messaging().send(message);
 
-    await db.ref("activeCalls/" + callId).set({
-      receiverUid: String(receiverUid)
-    });
+    res.json({ success: true, messageId: messageId });
 
-    res.json({
-      success: true,
-      messageId: messageId
-    });
   } catch (error) {
     console.error("Incoming call error:", error);
-
-    res.status(500).json({
-      error: error.message
-    });
+    res.status(500).json({ success: false, error: "Unable to send call notification." });
   }
 });
 
-// Notify receiver when caller ends call
-app.post("/send-call-ended", async (req, res) => {
+// Secure call-ended notification
+app.post("/send-call-ended", requireAuth, async (req, res) => {
   try {
-    const { callId } = req.body;
+    const uid = req.user.uid;
+    const callId = String(req.body.callId || "").trim();
 
-    if (!callId) {
-      return res.status(400).json({
-        error: "Missing callId"
-      });
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(callId)) {
+      return res.status(400).json({ success: false, error: "Invalid call ID." });
     }
 
-    const callSnapshot = await db
-      .ref("activeCalls/" + callId)
-      .once("value");
-
+    // Load the real call record
+    const callSnapshot = await db.ref("calls/" + callId).once("value");
     const callData = callSnapshot.val();
 
-    if (!callData || !callData.receiverUid) {
-      return res.status(404).json({
-        error: "Active call or receiver not found"
-      });
+    if (!callData) {
+      return res.status(404).json({ success: false, error: "Call not found." });
     }
 
-    const receiverUid = callData.receiverUid;
+    // This endpoint is currently used by the caller only
+    if (callData.callerUid !== uid) {
+      return res.status(403).json({ success: false, error: "Not authorized." });
+    }
 
-    const tokenSnapshot = await db
-      .ref("userFcmTokens/" + receiverUid)
-      .once("value");
+    if (callData.status !== "ended") {
+      return res.status(409).json({ success: false, error: "Call has not ended." });
+    }
 
+    const receiverUid = String(callData.receiverUid || "");
+
+    if (!receiverUid) {
+      return res.status(400).json({ success: false, error: "Invalid receiver." });
+    }
+
+    const tokenSnapshot = await db.ref("userFcmTokens/" + receiverUid).once("value");
     const tokenData = tokenSnapshot.val();
     const token = tokenData ? tokenData.token : null;
 
     if (!token) {
-      return res.status(404).json({
-        error: "Receiver FCM token not found"
-      });
+      return res.status(404).json({ success: false, error: "Receiver token not found." });
     }
 
     const message = {
       token: token,
       data: {
         type: "call_ended",
-        callId: String(callId)
+        callId: callId
       },
-      android: {
-        priority: "high"
-      }
+      android: { priority: "high" }
     };
 
     const messageId = await admin.messaging().send(message);
 
-    await db.ref("activeCalls/" + callId).remove();
+    res.json({ success: true, messageId: messageId });
 
-    res.json({
-      success: true,
-      messageId: messageId
-    });
   } catch (error) {
     console.error("Call ended notification error:", error);
-
-    res.status(500).json({
-      error: error.message
-    });
+    res.status(500).json({ success: false, error: "Unable to send call-ended notification." });
   }
 });
 
