@@ -206,6 +206,62 @@ app.post("/unblock-user", requireAuth, async (req, res) => {
   }
 });
 
+// Secure block status check
+app.post("/check-block-status", requireAuth, async (req, res) => {
+  try {
+    const currentUid = req.user.uid;
+    const otherUid = String(req.body.otherUid || "").trim();
+
+    if (!otherUid) {
+      return res.status(400).json({
+        success: false,
+        error: "Target user ID is required."
+      });
+    }
+
+    if (currentUid === otherUid) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid target user."
+      });
+    }
+
+    const [myBlockSnap, myUserBlockSnap, otherBlockSnap] =
+      await Promise.all([
+        db.ref(`blockedUsers/${currentUid}/${otherUid}`).once("value"),
+        db.ref(`users/${currentUid}/blockedUsers/${otherUid}`).once("value"),
+        db.ref(`blockedUsers/${otherUid}/${currentUid}`).once("value")
+      ]);
+
+    const isActive = (value) => {
+      return value !== null &&
+             typeof value === "object" &&
+             value.blocked === true;
+    };
+
+    const blockedByMe =
+      isActive(myBlockSnap.val()) ||
+      isActive(myUserBlockSnap.val());
+
+    const blockedByOther =
+      isActive(otherBlockSnap.val());
+
+    return res.json({
+      success: true,
+      blockedByMe: blockedByMe,
+      blockedByOther: blockedByOther
+    });
+
+  } catch (error) {
+    console.error("Check block status error:", error.message);
+
+    return res.status(500).json({
+      success: false,
+      error: "Unable to check block status."
+    });
+  }
+});
+
 // Validate Cloudinary URL
 function validCloudinaryUrl(url) {
   if (typeof url !== "string") return false;
