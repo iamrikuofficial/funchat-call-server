@@ -84,10 +84,18 @@ async function verifyUser(req) {
 
 // Authentication middleware
 async function requireAuth(req, res, next) {
+  console.log("AUTH REQUEST:", req.method, req.path);
+
   try {
     req.user = await verifyUser(req);
+
+    console.log("AUTH SUCCESS:", req.path, req.user.uid);
+
     next();
+
   } catch (error) {
+    console.error("AUTH FAILED:", req.path, error.message);
+
     res.status(401).json({
       success: false,
       error: "Please login again."
