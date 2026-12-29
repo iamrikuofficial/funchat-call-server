@@ -103,6 +103,109 @@ async function requireAuth(req, res, next) {
   }
 }
 
+// Secure block user
+app.post("/block-user", requireAuth, async (req, res) => {
+  try {
+    const currentUid = req.user.uid;
+    const targetUid = String(req.body.targetUid || "").trim();
+
+    if (!targetUid) {
+      return res.status(400).json({
+        success: false,
+        error: "Target user ID is required."
+      });
+    }
+
+    if (currentUid === targetUid) {
+      return res.status(400).json({
+        success: false,
+        error: "You cannot block yourself."
+      });
+    }
+
+    // Confirm target account exists
+    await admin.auth().getUser(targetUid);
+
+    const now = Date.now();
+
+    const blockData = {
+      blocked: true,
+      blockedUid: targetUid,
+      updatedAt: now
+    };
+
+    const reverseData = {
+      blocked: true,
+      blockedByUid: currentUid,
+      updatedAt: now
+    };
+
+    const updates = {};
+
+    updates[`blockedUsers/${currentUid}/${targetUid}`] = blockData;
+    updates[`users/${currentUid}/blockedUsers/${targetUid}`] = blockData;
+    updates[`users/${targetUid}/blockedBy/${currentUid}`] = reverseData;
+
+    await db.ref().update(updates);
+
+    return res.json({
+      success: true,
+      message: "User blocked successfully."
+    });
+
+  } catch (error) {
+    console.error("Block user error:", error.message);
+
+    return res.status(500).json({
+      success: false,
+      error: "Unable to block user."
+    });
+  }
+});
+
+// Secure unblock user
+app.post("/unblock-user", requireAuth, async (req, res) => {
+  try {
+    const currentUid = req.user.uid;
+    const targetUid = String(req.body.targetUid || "").trim();
+
+    if (!targetUid) {
+      return res.status(400).json({
+        success: false,
+        error: "Target user ID is required."
+      });
+    }
+
+    if (currentUid === targetUid) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid target user."
+      });
+    }
+
+    const updates = {};
+
+    updates[`blockedUsers/${currentUid}/${targetUid}`] = null;
+    updates[`users/${currentUid}/blockedUsers/${targetUid}`] = null;
+    updates[`users/${targetUid}/blockedBy/${currentUid}`] = null;
+
+    await db.ref().update(updates);
+
+    return res.json({
+      success: true,
+      message: "User unblocked successfully."
+    });
+
+  } catch (error) {
+    console.error("Unblock user error:", error.message);
+
+    return res.status(500).json({
+      success: false,
+      error: "Unable to unblock user."
+    });
+  }
+});
+
 // Validate Cloudinary URL
 function validCloudinaryUrl(url) {
   if (typeof url !== "string") return false;
