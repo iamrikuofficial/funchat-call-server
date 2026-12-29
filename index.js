@@ -1210,34 +1210,117 @@ app.post("/create-post", requireAuth, (req, res) => {
   });
 });
 
-// Get only the logged-in user's feed
-app.get("/get-feed", async (req, res) => {
+// Secure feed endpoint
+app.get("/get-feed", requireAuth, async (req, res) => {
   try {
-    const user = await verifyUser(req);
+    const uid = req.user.uid;
 
-    const snapshot = await db
-      .ref("userFeeds/" + user.uid)
-      .orderByChild("createdAt")
-      .limitToLast(50)
+    // 1. Get the logged-in user's friends
+    const friendsSnapshot = await db
+      .ref("friends/" + uid)
       .once("value");
 
-    const posts = [];
+    const allowedUsers = new Set([uid]);
 
-    snapshot.forEach(child => {
-      posts.push(child.val());
+    if (friendsSnapshot.exists()) {
+      const friends = friendsSnapshot.val();
+
+      if (friends && typeof friends === "object") {
+        Object.keys(friends).forEach(friendUid => {
+          const friendData = friends[friendUid];
+
+          if (
+            friendData === true ||
+            (friendData && typeof friendData === "object")
+          ) {
+            allowedUsers.add(friendUid);
+          }
+        });
+      }
+    }
+
+    // 2. Read recent feed posts
+    const postsSnapshot = await db
+      .ref("feedPosts")
+      .orderByChild("createdAt")
+      .limitToLast(500)
+      .once("value");
+
+    const allPosts = [];
+
+    postsSnapshot.forEach(child => {
+      const post = child.val();
+
+      if (!post || !post.uid) return;
+
+      allPosts.push({
+        ...post,
+        postId: post.postId || child.key
+      });
     });
 
-    posts.sort((a, b) => b.createdAt - a.createdAt);
+    // 3. Keep only own and friends' posts
+    const candidatePosts = allPosts.filter(post =>
+      allowedUsers.has(post.uid)
+    );
 
-    res.json({
+    // 4. Check block status for each post owner
+    const ownerUids = [
+      ...new Set(candidatePosts.map(post => post.uid))
+    ];
+
+    const blockResults = await Promise.all(
+      ownerUids.map(async ownerUid => {
+        if (ownerUid === uid) {
+          return { ownerUid, blocked: false };
+        }
+
+        const paths = [
+          "blockedUsers/" + uid + "/" + ownerUid,
+          "users/" + uid + "/blockedUsers/" + ownerUid,
+          "blockedUsers/" + ownerUid + "/" + uid,
+          "users/" + ownerUid + "/blockedUsers/" + uid,
+          "users/" + ownerUid + "/blockedBy/" + uid
+        ];
+
+        const snapshots = await Promise.all(
+          paths.map(path => db.ref(path).once("value"))
+        );
+
+        const blocked = snapshots.some(snapshot => {
+          const value = snapshot.val();
+          return value !== null && value !== false;
+        });
+
+        return { ownerUid, blocked };
+      })
+    );
+
+    const blockedOwners = new Set(
+      blockResults
+        .filter(result => result.blocked)
+        .map(result => result.ownerUid)
+    );
+
+    // 5. Remove blocked users' posts
+    const visiblePosts = candidatePosts
+      .filter(post => !blockedOwners.has(post.uid))
+      .sort((a, b) =>
+        (b.createdAt || 0) - (a.createdAt || 0)
+      )
+      .slice(0, 200);
+
+    return res.json({
       success: true,
-      posts: posts
+      posts: visiblePosts
     });
+
   } catch (error) {
     console.error("Get feed error:", error);
 
-    res.status(401).json({
-      error: error.message
+    return res.status(500).json({
+      success: false,
+      error: "Unable to load feed."
     });
   }
 });
