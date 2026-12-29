@@ -906,6 +906,7 @@ app.post(
 // Secure incoming call notification
 app.post("/send-incoming-call", requireAuth, async (req, res) => {
   try {
+    console.log("INCOMING CALL REQUEST RECEIVED", req.user.uid);
     const uid = req.user.uid;
     const callId = String(req.body.callId || "").trim();
 
