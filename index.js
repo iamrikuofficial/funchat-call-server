@@ -1425,7 +1425,7 @@ app.post("/send-friend-request-notification", requireAuth, async (req, res) => {
   }
 });
 
-// Secure like notification
+// FunChat notification Step 1 (corrected paths for feedPosts)
 app.post("/send-like-notification", requireAuth, async (req, res) => {
   try {
     const senderUid = req.user.uid;
@@ -1437,72 +1437,48 @@ app.post("/send-like-notification", requireAuth, async (req, res) => {
 
     const [postSnap, likeSnap] = await Promise.all([
       db.ref("feedPosts/" + postId).once("value"),
-      db.ref("postLikes/" + postId + "/" + senderUid).once("value")
+      db.ref("feedPosts/" + postId + "/likes/" + senderUid).once("value")
     ]);
 
-    if (!postSnap.exists()) {
-      return res.status(404).json({ success: false, error: "Post not found." });
-    }
+    if (!postSnap.exists()) return res.status(404).json({ success: false, error: "Post not found." });
+    if (!likeSnap.exists()) return res.status(403).json({ success: false, error: "Like record not found." });
 
-    if (!likeSnap.exists()) {
-      return res.status(403).json({ success: false, error: "Like record not found." });
+    const like = likeSnap.val();
+    if (like && typeof like === "object" && like.uid && like.uid !== senderUid) {
+      return res.status(403).json({ success: false, error: "Like author mismatch." });
     }
 
     const post = postSnap.val() || {};
-    const prep = await prepareSocialNotification(
-      senderUid,
-      post.uid,
-      (name) => name + " liked your post"
-    );
+    const prep = await prepareSocialNotification(senderUid, post.uid, name => name + " liked your post");
 
-    if (!prep.ok) {
-      return res.status(prep.status).json({ success: false, error: prep.error });
-    }
-    if (prep.skip) {
-      return res.json({ success: true, notificationSent: false, reason: prep.reason });
-    }
+    if (!prep.ok) return res.status(prep.status).json({ success: false, error: prep.error });
+    if (prep.skip) return res.json({ success: true, notificationSent: false, reason: prep.reason });
 
-    const result = await sendPushNotification(
-      prep.targetUid,
-      {
-        type: "like",
-        title: "New Like",
-        body: prep.body,
-        senderUid: senderUid,
-        senderName: prep.senderName,
-        postId: postId
-      },
-      "normal"
-    );
+    const result = await sendPushNotification(prep.targetUid, {
+      type: "like", title: "New Like", body: prep.body,
+      senderUid, senderName: prep.senderName, postId
+    }, "normal");
 
-    return res.json({
-      success: true,
-      notificationSent: result.sent,
-      reason: result.reason || null
-    });
+    return res.json({ success: true, notificationSent: result.sent, reason: result.reason || null });
   } catch (error) {
     console.error("Like notification error:", error);
     return res.status(500).json({ success: false, error: "Unable to send like notification." });
   }
 });
 
-// Secure comment notification
 app.post("/send-comment-notification", requireAuth, async (req, res) => {
   try {
     const senderUid = req.user.uid;
     const postId = String(req.body.postId || "").trim();
     const commentId = String(req.body.commentId || "").trim();
 
-    if (
-      !/^[A-Za-z0-9_-]{1,128}$/.test(postId) ||
-      !/^[A-Za-z0-9_-]{1,128}$/.test(commentId)
-    ) {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(postId) || !/^[A-Za-z0-9_-]{1,128}$/.test(commentId)) {
       return res.status(400).json({ success: false, error: "Invalid post or comment ID." });
     }
 
     const [postSnap, commentSnap] = await Promise.all([
       db.ref("feedPosts/" + postId).once("value"),
-      db.ref("postComments/" + postId + "/" + commentId).once("value")
+      db.ref("feedPosts/" + postId + "/comments/" + commentId).once("value")
     ]);
 
     if (!postSnap.exists() || !commentSnap.exists()) {
@@ -1512,50 +1488,31 @@ app.post("/send-comment-notification", requireAuth, async (req, res) => {
     const post = postSnap.val() || {};
     const comment = commentSnap.val() || {};
 
-    if (comment.uid && comment.uid !== senderUid) {
+    if (comment.uid !== senderUid) {
       return res.status(403).json({ success: false, error: "Comment author mismatch." });
     }
 
     const preview = String(comment.text || "").trim().substring(0, 120);
     const prep = await prepareSocialNotification(
-      senderUid,
-      post.uid,
-      (name) => preview ? (name + " commented: " + preview) : (name + " commented on your post")
+      senderUid, post.uid,
+      name => preview ? name + " commented: " + preview : name + " commented on your post"
     );
 
-    if (!prep.ok) {
-      return res.status(prep.status).json({ success: false, error: prep.error });
-    }
-    if (prep.skip) {
-      return res.json({ success: true, notificationSent: false, reason: prep.reason });
-    }
+    if (!prep.ok) return res.status(prep.status).json({ success: false, error: prep.error });
+    if (prep.skip) return res.json({ success: true, notificationSent: false, reason: prep.reason });
 
-    const result = await sendPushNotification(
-      prep.targetUid,
-      {
-        type: "comment",
-        title: "New Comment",
-        body: prep.body,
-        senderUid: senderUid,
-        senderName: prep.senderName,
-        postId: postId,
-        commentId: commentId
-      },
-      "normal"
-    );
+    const result = await sendPushNotification(prep.targetUid, {
+      type: "comment", title: "New Comment", body: prep.body,
+      senderUid, senderName: prep.senderName, postId, commentId
+    }, "normal");
 
-    return res.json({
-      success: true,
-      notificationSent: result.sent,
-      reason: result.reason || null
-    });
+    return res.json({ success: true, notificationSent: result.sent, reason: result.reason || null });
   } catch (error) {
     console.error("Comment notification error:", error);
     return res.status(500).json({ success: false, error: "Unable to send comment notification." });
   }
 });
 
-// Secure reply notification
 app.post("/send-reply-notification", requireAuth, async (req, res) => {
   try {
     const senderUid = req.user.uid;
@@ -1571,56 +1528,39 @@ app.post("/send-reply-notification", requireAuth, async (req, res) => {
       return res.status(400).json({ success: false, error: "Invalid post, comment, or reply ID." });
     }
 
-    const [commentSnap, replySnap] = await Promise.all([
-      db.ref("postComments/" + postId + "/" + commentId).once("value"),
-      db.ref("commentReplies/" + postId + "/" + commentId + "/" + replyId).once("value")
+    const commentPath = "feedPosts/" + postId + "/comments/" + commentId;
+    const [postSnap, commentSnap, replySnap] = await Promise.all([
+      db.ref("feedPosts/" + postId).once("value"),
+      db.ref(commentPath).once("value"),
+      db.ref(commentPath + "/replies/" + replyId).once("value")
     ]);
 
-    if (!commentSnap.exists() || !replySnap.exists()) {
-      return res.status(404).json({ success: false, error: "Comment or reply not found." });
+    if (!postSnap.exists() || !commentSnap.exists() || !replySnap.exists()) {
+      return res.status(404).json({ success: false, error: "Post, comment, or reply not found." });
     }
 
     const comment = commentSnap.val() || {};
     const reply = replySnap.val() || {};
 
-    if (reply.uid && reply.uid !== senderUid) {
+    if (reply.uid !== senderUid) {
       return res.status(403).json({ success: false, error: "Reply author mismatch." });
     }
 
     const preview = String(reply.text || "").trim().substring(0, 120);
     const prep = await prepareSocialNotification(
-      senderUid,
-      comment.uid,
-      (name) => preview ? (name + " replied: " + preview) : (name + " replied to your comment")
+      senderUid, comment.uid,
+      name => preview ? name + " replied: " + preview : name + " replied to your comment"
     );
 
-    if (!prep.ok) {
-      return res.status(prep.status).json({ success: false, error: prep.error });
-    }
-    if (prep.skip) {
-      return res.json({ success: true, notificationSent: false, reason: prep.reason });
-    }
+    if (!prep.ok) return res.status(prep.status).json({ success: false, error: prep.error });
+    if (prep.skip) return res.json({ success: true, notificationSent: false, reason: prep.reason });
 
-    const result = await sendPushNotification(
-      prep.targetUid,
-      {
-        type: "reply",
-        title: "New Reply",
-        body: prep.body,
-        senderUid: senderUid,
-        senderName: prep.senderName,
-        postId: postId,
-        commentId: commentId,
-        replyId: replyId
-      },
-      "normal"
-    );
+    const result = await sendPushNotification(prep.targetUid, {
+      type: "reply", title: "New Reply", body: prep.body,
+      senderUid, senderName: prep.senderName, postId, commentId, replyId
+    }, "normal");
 
-    return res.json({
-      success: true,
-      notificationSent: result.sent,
-      reason: result.reason || null
-    });
+    return res.json({ success: true, notificationSent: result.sent, reason: result.reason || null });
   } catch (error) {
     console.error("Reply notification error:", error);
     return res.status(500).json({ success: false, error: "Unable to send reply notification." });
