@@ -103,6 +103,38 @@ async function requireAuth(req, res, next) {
   }
 }
 
+// Common FCM push notification helper (friend_request, like, comment, reply ke liye reuse hoga)
+async function sendPushNotification(targetUid, dataPayload, priority = "high") {
+  const cleanTargetUid = String(targetUid || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(cleanTargetUid)) {
+    throw new Error("Invalid target user ID.");
+  }
+
+  const tokenSnap = await db
+    .ref("userFcmTokens/" + cleanTargetUid + "/token")
+    .once("value");
+
+  const fcmToken = tokenSnap.val();
+  if (!fcmToken) {
+    return { sent: false, reason: "Receiver has no FCM token" };
+  }
+
+  const stringData = {};
+  for (const [key, value] of Object.entries(dataPayload || {})) {
+    if (value !== undefined && value !== null) {
+      stringData[key] = String(value);
+    }
+  }
+
+  const messageId = await admin.messaging().send({
+    token: fcmToken,
+    data: stringData,
+    android: { priority: priority }
+  });
+
+  return { sent: true, messageId };
+}
+
 // Secure block user
 app.post("/block-user", requireAuth, async (req, res) => {
   try {
@@ -1111,30 +1143,23 @@ app.post("/send-incoming-call", requireAuth, async (req, res) => {
     const profile = profileSnapshot.val() || {};
     const callerName = String(profile.fullName || "FunChat User").substring(0, 80);
 
-    // Get receiver FCM token
-    const tokenSnapshot = await db.ref("userFcmTokens/" + receiverUid).once("value");
-    const tokenData = tokenSnapshot.val();
-    const token = tokenData ? tokenData.token : null;
-
-    if (!token) {
-      return res.status(404).json({ success: false, error: "Receiver token not found." });
-    }
-
-    const message = {
-      token: token,
-      data: {
+    const result = await sendPushNotification(
+      receiverUid,
+      {
         type: "incoming_call",
         callId: callId,
         callerUid: uid,
         callerName: callerName,
         callType: callType
       },
-      android: { priority: "high" }
-    };
+      "high"
+    );
 
-    const messageId = await admin.messaging().send(message);
+    if (!result.sent) {
+      return res.status(404).json({ success: false, error: "Receiver token not found." });
+    }
 
-    res.json({ success: true, messageId: messageId });
+    res.json({ success: true, messageId: result.messageId });
 
   } catch (error) {
     console.error("Incoming call error:", error);
@@ -1175,26 +1200,20 @@ app.post("/send-call-ended", requireAuth, async (req, res) => {
       return res.status(400).json({ success: false, error: "Invalid receiver." });
     }
 
-    const tokenSnapshot = await db.ref("userFcmTokens/" + receiverUid).once("value");
-    const tokenData = tokenSnapshot.val();
-    const token = tokenData ? tokenData.token : null;
-
-    if (!token) {
-      return res.status(404).json({ success: false, error: "Receiver token not found." });
-    }
-
-    const message = {
-      token: token,
-      data: {
+    const result = await sendPushNotification(
+      receiverUid,
+      {
         type: "call_ended",
         callId: callId
       },
-      android: { priority: "high" }
-    };
+      "high"
+    );
 
-    const messageId = await admin.messaging().send(message);
+    if (!result.sent) {
+      return res.status(404).json({ success: false, error: "Receiver token not found." });
+    }
 
-    res.json({ success: true, messageId: messageId });
+    res.json({ success: true, messageId: result.messageId });
 
   } catch (error) {
     console.error("Call ended notification error:", error);
@@ -1247,20 +1266,6 @@ app.post("/send-message-notification", requireAuth, async (req, res) => {
             });
         }
 
-        const tokenSnap = await admin.database()
-            .ref("userFcmTokens/" + receiverUid + "/token")
-            .once("value");
-
-        const fcmToken = tokenSnap.val();
-
-        if (!fcmToken) {
-            return res.json({
-                success: true,
-                notificationSent: false,
-                reason: "Receiver has no FCM token"
-            });
-        }
-
         const senderSnap = await admin.database()
             .ref("publicProfiles/" + senderUid)
             .once("value");
@@ -1286,10 +1291,9 @@ app.post("/send-message-notification", requireAuth, async (req, res) => {
             preview = "You received a new message";
         }
 
-        await admin.messaging().send({
-            token: fcmToken,
-
-            data: {
+        const result = await sendPushNotification(
+            receiverUid,
+            {
                 type: "message",
                 title: senderName,
                 body: preview,
@@ -1297,11 +1301,16 @@ app.post("/send-message-notification", requireAuth, async (req, res) => {
                 senderName: senderName,
                 chatId: chatId
             },
+            "high"
+        );
 
-            android: {
-                priority: "high"
-            }
-        });
+        if (!result.sent) {
+            return res.json({
+                success: true,
+                notificationSent: false,
+                reason: result.reason || "Receiver has no FCM token"
+            });
+        }
 
         return res.json({
             success: true,
@@ -1315,6 +1324,80 @@ app.post("/send-message-notification", requireAuth, async (req, res) => {
             error: "Unable to send notification"
         });
     }
+});
+
+// Secure friend request notification
+app.post("/send-friend-request-notification", requireAuth, async (req, res) => {
+  try {
+    const senderUid = req.user.uid;
+    const targetUid = String(req.body.targetUid || "").trim();
+
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(targetUid)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid target user ID."
+      });
+    }
+
+    if (senderUid === targetUid) {
+      return res.status(400).json({
+        success: false,
+        error: "Cannot send notification to yourself."
+      });
+    }
+
+    // Verify friend request exists in RTDB
+    const [reqSnap, reverseSnap] = await Promise.all([
+      db.ref("friendRequests/" + targetUid + "/" + senderUid).once("value"),
+      db.ref("friendRequests/" + senderUid + "/" + targetUid).once("value")
+    ]);
+
+    if (!reqSnap.exists() && !reverseSnap.exists()) {
+      return res.status(403).json({
+        success: false,
+        error: "Friend request record not found."
+      });
+    }
+
+    // Block check
+    const blockSnap = await db
+      .ref("blockedUsers/" + targetUid + "/" + senderUid)
+      .once("value");
+    if (blockSnap.exists() && blockSnap.val() && blockSnap.val().blocked === true) {
+      return res.status(403).json({
+        success: false,
+        error: "Notification blocked."
+      });
+    }
+
+    const senderSnap = await db.ref("publicProfiles/" + senderUid).once("value");
+    const sender = senderSnap.val() || {};
+    const senderName = String(sender.fullName || sender.username || "Someone").substring(0, 80);
+
+    const result = await sendPushNotification(
+      targetUid,
+      {
+        type: "friend_request",
+        title: "New Friend Request",
+        body: senderName + " sent you a friend request",
+        senderUid: senderUid,
+        senderName: senderName
+      },
+      "high"
+    );
+
+    return res.json({
+      success: true,
+      notificationSent: result.sent,
+      reason: result.reason || null
+    });
+  } catch (error) {
+    console.error("Friend request notification error:", error);
+    return res.status(500).json({
+      success: false,
+      error: "Unable to send friend request notification."
+    });
+  }
 });
 
 // Legacy endpoint disabled to prevent unmoderated publishing
