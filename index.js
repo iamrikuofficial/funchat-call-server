@@ -103,7 +103,7 @@ async function requireAuth(req, res, next) {
   }
 }
 
-// Common FCM push notification helper (friend_request, like, comment, reply ke liye reuse hoga)
+// Common FCM push notification helper (call, message, friend_request, like, comment, reply)
 async function sendPushNotification(targetUid, dataPayload, priority = "high") {
   const cleanTargetUid = String(targetUid || "").trim();
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(cleanTargetUid)) {
@@ -133,6 +133,43 @@ async function sendPushNotification(targetUid, dataPayload, priority = "high") {
   });
 
   return { sent: true, messageId };
+}
+
+// Common social notification guard (self-check + block check + sender name)
+async function prepareSocialNotification(senderUid, targetUid, fallbackBody) {
+  const cleanTargetUid = String(targetUid || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(cleanTargetUid)) {
+    return { ok: false, status: 400, error: "Invalid target user ID." };
+  }
+
+  if (senderUid === cleanTargetUid) {
+    return { ok: true, skip: true, reason: "Self action" };
+  }
+
+  const [blockSnap, reverseBlockSnap, senderSnap] = await Promise.all([
+    db.ref("blockedUsers/" + cleanTargetUid + "/" + senderUid).once("value"),
+    db.ref("blockedUsers/" + senderUid + "/" + cleanTargetUid).once("value"),
+    db.ref("publicProfiles/" + senderUid).once("value")
+  ]);
+
+  const isBlocked =
+    (blockSnap.exists() && blockSnap.val() && blockSnap.val().blocked === true) ||
+    (reverseBlockSnap.exists() && reverseBlockSnap.val() && reverseBlockSnap.val().blocked === true);
+
+  if (isBlocked) {
+    return { ok: false, status: 403, error: "Notification blocked." };
+  }
+
+  const sender = senderSnap.val() || {};
+  const senderName = String(sender.fullName || sender.username || "Someone").substring(0, 80);
+
+  return {
+    ok: true,
+    skip: false,
+    targetUid: cleanTargetUid,
+    senderName: senderName,
+    body: fallbackBody(senderName)
+  };
 }
 
 // Secure block user
@@ -845,7 +882,6 @@ function consumeModerationApprovals(
     approvalsToConsume.push(token);
   }
 
-  // Consume all tokens only after every token passes.
   for (const token of approvalsToConsume) {
     moderationApprovals.delete(token);
   }
@@ -908,7 +944,6 @@ app.post(
         );
       }
 
-      // No upload before successful moderation
       await moderateContent(caption, frames);
 
       const secureUrl = await uploadToCloudinary(
@@ -1030,10 +1065,8 @@ app.post(
         });
       }
 
-      // Check caption again before publishing
       await moderateContent(caption, []);
 
-      // Consume one-time moderation approvals
       const tokensConsumed = consumeModerationApprovals(
         uid,
         mediaUrls,
@@ -1113,7 +1146,6 @@ app.post("/send-incoming-call", requireAuth, async (req, res) => {
       return res.status(400).json({ success: false, error: "Invalid call ID." });
     }
 
-    // Load the real call record from Firebase
     const callSnapshot = await db.ref("calls/" + callId).once("value");
     const callData = callSnapshot.val();
 
@@ -1121,7 +1153,6 @@ app.post("/send-incoming-call", requireAuth, async (req, res) => {
       return res.status(404).json({ success: false, error: "Call not found." });
     }
 
-    // Only the actual caller can send this notification
     if (callData.callerUid !== uid) {
       return res.status(403).json({ success: false, error: "Not authorized." });
     }
@@ -1138,7 +1169,6 @@ app.post("/send-incoming-call", requireAuth, async (req, res) => {
       return res.status(400).json({ success: false, error: "Invalid call details." });
     }
 
-    // Get caller name from trusted public profile
     const profileSnapshot = await db.ref("publicProfiles/" + uid).once("value");
     const profile = profileSnapshot.val() || {};
     const callerName = String(profile.fullName || "FunChat User").substring(0, 80);
@@ -1177,7 +1207,6 @@ app.post("/send-call-ended", requireAuth, async (req, res) => {
       return res.status(400).json({ success: false, error: "Invalid call ID." });
     }
 
-    // Load the real call record
     const callSnapshot = await db.ref("calls/" + callId).once("value");
     const callData = callSnapshot.val();
 
@@ -1185,7 +1214,6 @@ app.post("/send-call-ended", requireAuth, async (req, res) => {
       return res.status(404).json({ success: false, error: "Call not found." });
     }
 
-    // This endpoint is currently used by the caller only
     if (callData.callerUid !== uid) {
       return res.status(403).json({ success: false, error: "Not authorized." });
     }
@@ -1346,7 +1374,6 @@ app.post("/send-friend-request-notification", requireAuth, async (req, res) => {
       });
     }
 
-    // Verify friend request exists in RTDB
     const [reqSnap, reverseSnap] = await Promise.all([
       db.ref("friendRequests/" + targetUid + "/" + senderUid).once("value"),
       db.ref("friendRequests/" + senderUid + "/" + targetUid).once("value")
@@ -1359,29 +1386,27 @@ app.post("/send-friend-request-notification", requireAuth, async (req, res) => {
       });
     }
 
-    // Block check
-    const blockSnap = await db
-      .ref("blockedUsers/" + targetUid + "/" + senderUid)
-      .once("value");
-    if (blockSnap.exists() && blockSnap.val() && blockSnap.val().blocked === true) {
-      return res.status(403).json({
-        success: false,
-        error: "Notification blocked."
-      });
+    const prep = await prepareSocialNotification(
+      senderUid,
+      targetUid,
+      (name) => name + " sent you a friend request"
+    );
+
+    if (!prep.ok) {
+      return res.status(prep.status).json({ success: false, error: prep.error });
+    }
+    if (prep.skip) {
+      return res.json({ success: true, notificationSent: false, reason: prep.reason });
     }
 
-    const senderSnap = await db.ref("publicProfiles/" + senderUid).once("value");
-    const sender = senderSnap.val() || {};
-    const senderName = String(sender.fullName || sender.username || "Someone").substring(0, 80);
-
     const result = await sendPushNotification(
-      targetUid,
+      prep.targetUid,
       {
         type: "friend_request",
         title: "New Friend Request",
-        body: senderName + " sent you a friend request",
+        body: prep.body,
         senderUid: senderUid,
-        senderName: senderName
+        senderName: prep.senderName
       },
       "high"
     );
@@ -1400,6 +1425,208 @@ app.post("/send-friend-request-notification", requireAuth, async (req, res) => {
   }
 });
 
+// Secure like notification
+app.post("/send-like-notification", requireAuth, async (req, res) => {
+  try {
+    const senderUid = req.user.uid;
+    const postId = String(req.body.postId || "").trim();
+
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(postId)) {
+      return res.status(400).json({ success: false, error: "Invalid post ID." });
+    }
+
+    const [postSnap, likeSnap] = await Promise.all([
+      db.ref("feedPosts/" + postId).once("value"),
+      db.ref("postLikes/" + postId + "/" + senderUid).once("value")
+    ]);
+
+    if (!postSnap.exists()) {
+      return res.status(404).json({ success: false, error: "Post not found." });
+    }
+
+    if (!likeSnap.exists()) {
+      return res.status(403).json({ success: false, error: "Like record not found." });
+    }
+
+    const post = postSnap.val() || {};
+    const prep = await prepareSocialNotification(
+      senderUid,
+      post.uid,
+      (name) => name + " liked your post"
+    );
+
+    if (!prep.ok) {
+      return res.status(prep.status).json({ success: false, error: prep.error });
+    }
+    if (prep.skip) {
+      return res.json({ success: true, notificationSent: false, reason: prep.reason });
+    }
+
+    const result = await sendPushNotification(
+      prep.targetUid,
+      {
+        type: "like",
+        title: "New Like",
+        body: prep.body,
+        senderUid: senderUid,
+        senderName: prep.senderName,
+        postId: postId
+      },
+      "normal"
+    );
+
+    return res.json({
+      success: true,
+      notificationSent: result.sent,
+      reason: result.reason || null
+    });
+  } catch (error) {
+    console.error("Like notification error:", error);
+    return res.status(500).json({ success: false, error: "Unable to send like notification." });
+  }
+});
+
+// Secure comment notification
+app.post("/send-comment-notification", requireAuth, async (req, res) => {
+  try {
+    const senderUid = req.user.uid;
+    const postId = String(req.body.postId || "").trim();
+    const commentId = String(req.body.commentId || "").trim();
+
+    if (
+      !/^[A-Za-z0-9_-]{1,128}$/.test(postId) ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(commentId)
+    ) {
+      return res.status(400).json({ success: false, error: "Invalid post or comment ID." });
+    }
+
+    const [postSnap, commentSnap] = await Promise.all([
+      db.ref("feedPosts/" + postId).once("value"),
+      db.ref("postComments/" + postId + "/" + commentId).once("value")
+    ]);
+
+    if (!postSnap.exists() || !commentSnap.exists()) {
+      return res.status(404).json({ success: false, error: "Post or comment not found." });
+    }
+
+    const post = postSnap.val() || {};
+    const comment = commentSnap.val() || {};
+
+    if (comment.uid && comment.uid !== senderUid) {
+      return res.status(403).json({ success: false, error: "Comment author mismatch." });
+    }
+
+    const preview = String(comment.text || "").trim().substring(0, 120);
+    const prep = await prepareSocialNotification(
+      senderUid,
+      post.uid,
+      (name) => preview ? (name + " commented: " + preview) : (name + " commented on your post")
+    );
+
+    if (!prep.ok) {
+      return res.status(prep.status).json({ success: false, error: prep.error });
+    }
+    if (prep.skip) {
+      return res.json({ success: true, notificationSent: false, reason: prep.reason });
+    }
+
+    const result = await sendPushNotification(
+      prep.targetUid,
+      {
+        type: "comment",
+        title: "New Comment",
+        body: prep.body,
+        senderUid: senderUid,
+        senderName: prep.senderName,
+        postId: postId,
+        commentId: commentId
+      },
+      "normal"
+    );
+
+    return res.json({
+      success: true,
+      notificationSent: result.sent,
+      reason: result.reason || null
+    });
+  } catch (error) {
+    console.error("Comment notification error:", error);
+    return res.status(500).json({ success: false, error: "Unable to send comment notification." });
+  }
+});
+
+// Secure reply notification
+app.post("/send-reply-notification", requireAuth, async (req, res) => {
+  try {
+    const senderUid = req.user.uid;
+    const postId = String(req.body.postId || "").trim();
+    const commentId = String(req.body.commentId || "").trim();
+    const replyId = String(req.body.replyId || "").trim();
+
+    if (
+      !/^[A-Za-z0-9_-]{1,128}$/.test(postId) ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(commentId) ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(replyId)
+    ) {
+      return res.status(400).json({ success: false, error: "Invalid post, comment, or reply ID." });
+    }
+
+    const [commentSnap, replySnap] = await Promise.all([
+      db.ref("postComments/" + postId + "/" + commentId).once("value"),
+      db.ref("commentReplies/" + postId + "/" + commentId + "/" + replyId).once("value")
+    ]);
+
+    if (!commentSnap.exists() || !replySnap.exists()) {
+      return res.status(404).json({ success: false, error: "Comment or reply not found." });
+    }
+
+    const comment = commentSnap.val() || {};
+    const reply = replySnap.val() || {};
+
+    if (reply.uid && reply.uid !== senderUid) {
+      return res.status(403).json({ success: false, error: "Reply author mismatch." });
+    }
+
+    const preview = String(reply.text || "").trim().substring(0, 120);
+    const prep = await prepareSocialNotification(
+      senderUid,
+      comment.uid,
+      (name) => preview ? (name + " replied: " + preview) : (name + " replied to your comment")
+    );
+
+    if (!prep.ok) {
+      return res.status(prep.status).json({ success: false, error: prep.error });
+    }
+    if (prep.skip) {
+      return res.json({ success: true, notificationSent: false, reason: prep.reason });
+    }
+
+    const result = await sendPushNotification(
+      prep.targetUid,
+      {
+        type: "reply",
+        title: "New Reply",
+        body: prep.body,
+        senderUid: senderUid,
+        senderName: prep.senderName,
+        postId: postId,
+        commentId: commentId,
+        replyId: replyId
+      },
+      "normal"
+    );
+
+    return res.json({
+      success: true,
+      notificationSent: result.sent,
+      reason: result.reason || null
+    });
+  } catch (error) {
+    console.error("Reply notification error:", error);
+    return res.status(500).json({ success: false, error: "Unable to send reply notification." });
+  }
+});
+
 // Legacy endpoint disabled to prevent unmoderated publishing
 app.post("/create-post", requireAuth, (req, res) => {
   res.status(410).json({
@@ -1413,7 +1640,6 @@ app.get("/get-feed", requireAuth, async (req, res) => {
   try {
     const uid = req.user.uid;
 
-    // 1. Get the logged-in user's friends
     const friendsSnapshot = await db
       .ref("friends/" + uid)
       .once("value");
@@ -1437,7 +1663,6 @@ app.get("/get-feed", requireAuth, async (req, res) => {
       }
     }
 
-    // 2. Read recent feed posts
     const postsSnapshot = await db
       .ref("feedPosts")
       .orderByChild("createdAt")
@@ -1457,12 +1682,10 @@ app.get("/get-feed", requireAuth, async (req, res) => {
       });
     });
 
-    // 3. Keep only own and friends' posts
     const candidatePosts = allPosts.filter(post =>
       allowedUsers.has(post.uid)
     );
 
-    // 4. Check block status for each post owner
     const ownerUids = [
       ...new Set(candidatePosts.map(post => post.uid))
     ];
@@ -1500,7 +1723,6 @@ app.get("/get-feed", requireAuth, async (req, res) => {
         .map(result => result.ownerUid)
     );
 
-    // 5. Remove blocked users' posts
     const visiblePosts = candidatePosts
       .filter(post => !blockedOwners.has(post.uid))
       .sort((a, b) =>
