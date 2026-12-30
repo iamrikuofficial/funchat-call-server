@@ -1206,12 +1206,16 @@ app.post("/send-call-ended", requireAuth, async (req, res) => {
 app.post("/send-message-notification", requireAuth, async (req, res) => {
     try {
         const senderUid = req.user.uid;
-        const chatId = req.body.chatId;
-        const messageKey = req.body.messageKey;
+        const chatId = String(req.body.chatId || "").trim();
+        const messageKey = String(req.body.messageKey || "").trim();
 
-        if (!senderUid || !chatId || !messageKey) {
+        if (
+            !/^[A-Za-z0-9_-]{1,256}$/.test(chatId) ||
+            !/^[A-Za-z0-9_-]{1,128}$/.test(messageKey)
+        ) {
             return res.status(400).json({
-                error: "Missing required fields"
+                success: false,
+                error: "Invalid chat or message key"
             });
         }
 
