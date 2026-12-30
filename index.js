@@ -1202,6 +1202,117 @@ app.post("/send-call-ended", requireAuth, async (req, res) => {
   }
 });
 
+// Secure message notification
+app.post("/send-message-notification", requireAuth, async (req, res) => {
+    try {
+        const senderUid = req.user.uid;
+        const chatId = req.body.chatId;
+        const messageKey = req.body.messageKey;
+
+        if (!senderUid || !chatId || !messageKey) {
+            return res.status(400).json({
+                error: "Missing required fields"
+            });
+        }
+
+        const ids = chatId.split("_");
+
+        if (ids.length !== 2 || !ids.includes(senderUid)) {
+            return res.status(403).json({
+                error: "Invalid chat"
+            });
+        }
+
+        const receiverUid = ids.find(id => id !== senderUid);
+
+        const messageSnap = await admin.database()
+            .ref("chats/" + chatId + "/messages/" + messageKey)
+            .once("value");
+
+        if (!messageSnap.exists()) {
+            return res.status(404).json({
+                error: "Message not found"
+            });
+        }
+
+        const message = messageSnap.val();
+
+        if (message.senderUid !== senderUid) {
+            return res.status(403).json({
+                error: "Sender verification failed"
+            });
+        }
+
+        const tokenSnap = await admin.database()
+            .ref("userFcmTokens/" + receiverUid + "/token")
+            .once("value");
+
+        const fcmToken = tokenSnap.val();
+
+        if (!fcmToken) {
+            return res.json({
+                success: true,
+                notificationSent: false,
+                reason: "Receiver has no FCM token"
+            });
+        }
+
+        const senderSnap = await admin.database()
+            .ref("publicProfiles/" + senderUid)
+            .once("value");
+
+        const sender = senderSnap.val() || {};
+        const senderName = sender.fullName || sender.username || "Someone";
+
+        let preview = message.text || "";
+
+        if (message.mediaType === "audio") {
+            preview = "Voice message";
+        } else if (message.mediaType === "video") {
+            preview = "Video";
+        } else if (message.mediaUrl && !preview) {
+            preview = "Photo";
+        }
+
+        if (message.disappearing === true) {
+            preview = "You received a disappearing message";
+        }
+
+        if (!preview) {
+            preview = "You received a new message";
+        }
+
+        await admin.messaging().send({
+            token: fcmToken,
+
+            data: {
+                type: "message",
+                title: senderName,
+                body: preview,
+                senderUid: senderUid,
+                senderName: senderName,
+                chatId: chatId
+            },
+
+            android: {
+                priority: "high"
+            }
+        });
+
+        return res.json({
+            success: true,
+            notificationSent: true
+        });
+
+    } catch (error) {
+        console.error("Message notification error:", error);
+
+        return res.status(500).json({
+            error: "Unable to send notification"
+        });
+    }
+});
+
 // Legacy endpoint disabled to prevent unmoderated publishing
 app.post("/create-post", requireAuth, (req, res) => {
   res.status(410).json({
