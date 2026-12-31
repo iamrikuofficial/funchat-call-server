@@ -103,7 +103,7 @@ async function requireAuth(req, res, next) {
   }
 }
 
-// Common FCM push notification helper (call, message, friend_request, like, comment, reply)
+// Common FCM push notification helper (call, message, friend_request, friend_accepted, like, comment, reply)
 async function sendPushNotification(targetUid, dataPayload, priority = "high") {
   const cleanTargetUid = String(targetUid || "").trim();
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(cleanTargetUid)) {
@@ -192,7 +192,6 @@ app.post("/block-user", requireAuth, async (req, res) => {
       });
     }
 
-    // Confirm target account exists
     await admin.auth().getUser(targetUid);
 
     const now = Date.now();
@@ -421,7 +420,6 @@ function detectImageMimeType(buffer) {
 async function moderateContent(caption, imageBuffers) {
     checkModerationConfig();
 
-    // 1. Caption moderation
     if (caption && caption.trim()) {
         const textResult = await openai.moderations.create({
             model: "omni-moderation-latest",
@@ -441,7 +439,6 @@ async function moderateContent(caption, imageBuffers) {
         }
     }
 
-    // 2. Check every image/frame separately
     for (const imageBuffer of imageBuffers || []) {
         const mimeType = detectImageMimeType(imageBuffer);
 
@@ -1421,6 +1418,88 @@ app.post("/send-friend-request-notification", requireAuth, async (req, res) => {
     return res.status(500).json({
       success: false,
       error: "Unable to send friend request notification."
+    });
+  }
+});
+
+// Secure friend accepted notification
+app.post("/send-friend-accepted-notification", requireAuth, async (req, res) => {
+  try {
+    const senderUid = req.user.uid;
+    const targetUid = String(req.body.targetUid || "").trim();
+
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(targetUid)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid target user ID."
+      });
+    }
+
+    if (senderUid === targetUid) {
+      return res.status(400).json({
+        success: false,
+        error: "Cannot send notification to yourself."
+      });
+    }
+
+    // Verify that both users are now friends.
+    const [senderFriendSnap, targetFriendSnap] = await Promise.all([
+      db.ref("friends/" + senderUid + "/" + targetUid).once("value"),
+      db.ref("friends/" + targetUid + "/" + senderUid).once("value")
+    ]);
+
+    if (!senderFriendSnap.exists() || !targetFriendSnap.exists()) {
+      return res.status(403).json({
+        success: false,
+        error: "Friendship record not found."
+      });
+    }
+
+    const prep = await prepareSocialNotification(
+      senderUid,
+      targetUid,
+      (name) => name + " accepted your friend request"
+    );
+
+    if (!prep.ok) {
+      return res.status(prep.status).json({
+        success: false,
+        error: prep.error
+      });
+    }
+
+    if (prep.skip) {
+      return res.json({
+        success: true,
+        notificationSent: false,
+        reason: prep.reason
+      });
+    }
+
+    const result = await sendPushNotification(
+      prep.targetUid,
+      {
+        type: "friend_accepted",
+        title: "Friend Request Accepted",
+        body: prep.body,
+        senderUid: senderUid,
+        senderName: prep.senderName
+      },
+      "high"
+    );
+
+    return res.json({
+      success: true,
+      notificationSent: result.sent,
+      reason: result.reason || null
+    });
+
+  } catch (error) {
+    console.error("Friend accepted notification error:", error);
+
+    return res.status(500).json({
+      success: false,
+      error: "Unable to send friend accepted notification."
     });
   }
 });
